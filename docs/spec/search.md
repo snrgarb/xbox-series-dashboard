@@ -505,6 +505,7 @@ How it opens (C/ConsoleKeyboard.cs:88-107): on Search, always empty, cursor 0, S
 
 - Any printable character typed goes in at the cursor **exactly as typed** (its own case, whatever the on-screen Shift says), and turns Shift off. On Search this works with the on-screen keyboard up **or away** (CT/SearchTests.cs:471, 869).
 - Space types a space (it never presses the focused key). Backspace deletes before the cursor.
+- **Ctrl+V and Shift+Insert paste the clipboard's text at the caret**, as if typed: its first line only, its tabs and any other control characters left out, and cut to the field's most (docs/spec/apps.md, 4.2). With the clipboard empty, or another program holding it open, nothing happens.
 - The arrow keys are the D-pad: they move focus, not the caret.
 - Enter presses whatever has focus, as A does: the focused key, the search box, a tile.
 - Escape: in text entry, cancels as B does. On Search it is not handled by the page: **UNVERIFIED** (Playnite's own).
@@ -645,7 +646,7 @@ While it is up it has the pad: every button is taken here, and neither the page 
 | X, Y, LB, RB, left stick click, LT | Backspace, space, cursor left / right, Shift, symbols |
 | RT, right stick click, View, anything else | Nothing (swallowed) |
 | Guide | The Guide opens over it and has the pad until it closes; text entry is still there after (CT/TextEntryTests.cs:345) |
-| Physical keyboard | Section 8.4; Escape drops as B does |
+| Physical keyboard | Section 8.4; Escape drops as B does; Ctrl+V and Shift+Insert paste |
 
 Not while it is up: the Tile menu (C/ExtensionCore.TileMenu.cs:33), Y's Search (C/ExtensionCore.Search.cs:80), a tile's A (C/ExtensionCore.cs:1333). The Idle screen opening a game's hub drops it first (C/ExtensionCore.Idle.cs:171-176; M5).
 

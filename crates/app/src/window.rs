@@ -25,7 +25,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::sounds::Sounds;
@@ -96,6 +96,9 @@ struct App {
     pad: Pad,
     /// Keys pressed since the pad was last looked at, as the buttons they stand for, or as the text they type.
     keys: Vec<KeyPress>,
+    /// The modifiers held as the keyboard last said: Ctrl, Shift and Alt, for Paste and for keeping chords from
+    /// typing anything.
+    modifiers: ModifiersState,
     /// The Overlay, made once Home's first frame is out. None before, anywhere but Windows, and where it could not
     /// be made. Before `state`, so it is dropped before the device it draws with.
     overlay: Option<Overlay>,
@@ -351,6 +354,53 @@ enum KeyPress {
     Backspace { repeat: bool },
     /// What a key types, for a page that takes text (text entry). Nothing anywhere else.
     Text(String),
+    /// Ctrl+V or Shift+Insert: the clipboard's text, to be put in where text is being typed.
+    Paste(String),
+}
+
+/// What a pressed key of a physical keyboard stands for, before the clipboard is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pressed {
+    /// A key that stands for a button of the pad.
+    Button { button: Button, repeat: bool },
+    /// Backspace: it deletes where text is being typed, and is B anywhere else.
+    Backspace { repeat: bool },
+    /// What a key types.
+    Text(String),
+    /// Ctrl+V or Shift+Insert: the clipboard's text is to be read and pasted.
+    Paste,
+}
+
+/// The key a physical keyboard pressed stands for, with the modifiers held at the time. None when it stands for
+/// nothing: a key that types nothing, or a Ctrl or Alt chord that is not Paste. Control characters are never text.
+fn pressed(key: &Key, text: Option<&str>, modifiers: ModifiersState, repeat: bool) -> Option<Pressed> {
+    let button = match key {
+        Key::Named(NamedKey::ArrowLeft) => Button::Left,
+        Key::Named(NamedKey::ArrowRight) => Button::Right,
+        Key::Named(NamedKey::ArrowUp) => Button::Up,
+        Key::Named(NamedKey::ArrowDown) => Button::Down,
+        Key::Named(NamedKey::Enter) => Button::A,
+        Key::Named(NamedKey::Backspace) => return Some(Pressed::Backspace { repeat }),
+        // Esc is B, and at Home with nothing open it is the way out.
+        Key::Named(NamedKey::Escape) => Button::B,
+        _ => {
+            // Ctrl+V and Shift+Insert paste. Ctrl+V comes as "v" or as the control character it sends.
+            let v = text == Some("\u{16}")
+                || matches!(key, Key::Character(chars) if chars.as_str().eq_ignore_ascii_case("v") || chars.as_str() == "\u{16}");
+            if modifiers.control_key() && v || modifiers.shift_key() && matches!(key, Key::Named(NamedKey::Insert)) {
+                return Some(Pressed::Paste);
+            }
+            // No other Ctrl or Alt chord types anything.
+            if modifiers.control_key() || modifiers.alt_key() {
+                return None;
+            }
+            // Any other key is what it types, Space among them. Control characters are never forwarded, whatever
+            // the key.
+            let typed: String = text?.chars().filter(|c| !c.is_control()).collect();
+            return (!typed.is_empty()).then_some(Pressed::Text(typed));
+        }
+    };
+    Some(Pressed::Button { button, repeat })
 }
 
 /// How often the Apps started before are looked for a window: the Guide lists those that have one as running.
@@ -508,6 +558,7 @@ pub fn run(
             args.fake_pad_battery,
         ),
         keys: Vec::new(),
+        modifiers: ModifiersState::empty(),
         overlay: None,
         overlay_tried: false,
         overlay_store: ui::Store::default(),
@@ -2172,6 +2223,9 @@ impl ApplicationHandler for App {
                 KeyPress::Text(text) => {
                     self.dashboard.typed(Typed::Text(&text));
                 }
+                KeyPress::Paste(text) => {
+                    self.dashboard.typed(Typed::Paste(&text));
+                }
             }
         }
         for press in presses {
@@ -2380,37 +2434,39 @@ impl App {
                 event_loop.exit();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let button = match event.logical_key {
-                    Key::Named(NamedKey::ArrowLeft) => Button::Left,
-                    Key::Named(NamedKey::ArrowRight) => Button::Right,
-                    Key::Named(NamedKey::ArrowUp) => Button::Up,
-                    Key::Named(NamedKey::ArrowDown) => Button::Down,
-                    Key::Named(NamedKey::Enter) => Button::A,
-                    Key::Named(NamedKey::Backspace) => {
-                        self.keys.push(KeyPress::Backspace { repeat: event.repeat });
-                        return;
-                    }
+                let Some(pressed) = pressed(&event.logical_key, event.text.as_deref(), self.modifiers, event.repeat)
+                else {
+                    return;
+                };
+                match pressed {
                     // Esc is B, and at Home with nothing open it is the way out. On a page it closes what B
                     // closes: text entry first, dropping the text (docs/spec/search.md, 8.4).
-                    Key::Named(NamedKey::Escape) => {
+                    Pressed::Button { button: Button::B, repeat } => {
                         let nothing_open = !self.dashboard.guide_open()
                             && self.dashboard.pages_up() == 0
                             && !self.dashboard.starting_up();
                         if nothing_open && self.dashboard.playing().is_none() {
                             event_loop.exit();
                         }
-                        Button::B
+                        self.keys.push(KeyPress::Button(Press { button: Button::B, repeat }));
                     }
-                    // Any other key is what it types, Space among them: a page that takes text gets it as typed.
-                    _ => {
-                        if let Some(text) = event.text {
-                            self.keys.push(KeyPress::Text(text.to_string()));
-                        }
-                        return;
+                    Pressed::Button { button, repeat } => {
+                        self.keys.push(KeyPress::Button(Press { button, repeat }));
                     }
-                };
-                self.keys.push(KeyPress::Button(Press { button, repeat: event.repeat }));
+                    Pressed::Backspace { repeat } => {
+                        self.keys.push(KeyPress::Backspace { repeat });
+                    }
+                    Pressed::Text(text) => {
+                        self.keys.push(KeyPress::Text(text));
+                    }
+                    // An empty clipboard, or one another program holds open, pastes nothing.
+                    Pressed::Paste => match shell::clipboard::text() {
+                        Some(text) if !text.is_empty() => self.keys.push(KeyPress::Paste(text)),
+                        _ => {}
+                    },
+                }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 state.config.width = size.width;
                 state.config.height = size.height;
@@ -2620,6 +2676,30 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_v_and_shift_insert_paste_and_no_ctrl_or_alt_chord_types_anything() {
+        let none = ModifiersState::empty();
+        let ctrl = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+        let shift = ModifiersState::SHIFT;
+        // Ctrl+V, as the letter or as the control character Windows sends for it, with Shift or not.
+        assert_eq!(pressed(&Key::Character("v".into()), None, ctrl, false), Some(Pressed::Paste));
+        assert_eq!(pressed(&Key::Character("V".into()), None, ctrl | shift, false), Some(Pressed::Paste));
+        assert_eq!(pressed(&Key::Character("\u{16}".into()), Some("\u{16}"), ctrl, false), Some(Pressed::Paste));
+        // Shift+Insert.
+        assert_eq!(pressed(&Key::Named(NamedKey::Insert), None, shift, false), Some(Pressed::Paste));
+        // The control character is never text, whatever the key, and no other Ctrl or Alt chord types anything.
+        assert_eq!(pressed(&Key::Character("\u{16}".into()), Some("\u{16}"), none, false), None);
+        assert_eq!(pressed(&Key::Character("c".into()), Some("c"), ctrl, false), None);
+        assert_eq!(pressed(&Key::Character("f".into()), Some("f"), alt, false), None);
+        // A plain key is its text; the keys of the pad are buttons.
+        assert_eq!(pressed(&Key::Character("x".into()), Some("x"), none, false), Some(Pressed::Text("x".into())));
+        assert_eq!(
+            pressed(&Key::Named(NamedKey::Enter), None, none, false),
+            Some(Pressed::Button { button: Button::A, repeat: false })
+        );
+    }
 
     #[test]
     fn with_pause_the_game_on_the_game_is_frozen_under_the_guide_and_let_go_after() {

@@ -295,6 +295,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pasted_path_is_cleaned_on_keep_and_offers_its_name() {
+        let mut page = Add::open(What::Game);
+        let library = model::Library::default();
+        let options = crate::settings::Options::default();
+        let around = Around {
+            library: &library,
+            playing: None,
+            options,
+            now: std::time::Instant::now(),
+            now_playing: crate::now_playing::none(),
+            discord: crate::no_discord(),
+        };
+        // Pasted as Explorer's "Copy as path" leaves it, with the quotes round it.
+        let mut entry = crate::keyboard::TextEntry::open(page.caption(Control::Path), page.entry_text());
+        let pasted = crate::keyboard::Typed::Paste("\"C:\\Games\\Tern\\tern.exe\"");
+        assert!(crate::pages::Page::typed(&mut entry, pasted, around));
+        crate::pages::Page::press(&mut entry, Press { button: Button::Menu, repeat: false }, around);
+        let kept = crate::pages::Page::says(&mut entry).expect("Menu keeps the text");
+        page.entry(kept, around);
+        // The path loses the quotes, and the Name is offered the program's name.
+        assert_eq!(page.name, "tern");
+        assert_eq!(
+            page.change(),
+            Some(ByHand::AddGame { path: PathBuf::from(r"C:\Games\Tern\tern.exe"), name: "tern".into(), art: None })
+        );
+    }
+
+    #[test]
     fn add_asks_once_there_is_a_path_and_a_name_and_a_path_offers_its_name() {
         let mut page = Add::open(What::Game);
         assert_eq!(page.change(), None);

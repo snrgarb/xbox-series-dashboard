@@ -178,8 +178,8 @@ pub trait Page {
         Repeat::default()
     }
 
-    /// What a physical keyboard typed that is text's (letters, Space, Backspace), while the page is on top. True
-    /// if the page takes text now; false, and Backspace is B as it is everywhere else and the rest is nothing.
+    /// What a physical keyboard typed that is text's (letters, Space, Backspace, Paste), while the page is on top.
+    /// True if the page takes text now; false, and Backspace is B as it is everywhere else and the rest is nothing.
     fn typed(&mut self, _typed: Typed, _around: Around) -> bool {
         false
     }

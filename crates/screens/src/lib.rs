@@ -1037,9 +1037,9 @@ impl Dashboard {
             && !self.pages.is_empty()
     }
 
-    /// What a physical keyboard typed that is text's: letters, Space, Backspace. It goes to the page that has the
-    /// pad, if that takes text now (text entry; Search). False if nothing took it: Backspace is then B, as it is
-    /// everywhere else, and anything else nothing.
+    /// What a physical keyboard typed that is text's: letters, Space, Backspace, and a Paste. It goes to the page
+    /// that has the pad, if that takes text now (text entry; Search). False if nothing took it: Backspace is then B,
+    /// as it is everywhere else, and anything else nothing.
     pub fn typed(&mut self, typed: keyboard::Typed) -> bool {
         // The key that wakes the Idle screen types nothing.
         if self.idle.typed(self.now) {
@@ -2933,6 +2933,12 @@ mod tests {
         for &button in buttons {
             dashboard.press(Press { button, repeat: false });
         }
+    }
+
+    #[test]
+    fn a_paste_with_nothing_taking_text_does_nothing() {
+        let mut dashboard = Dashboard::new(fake_library());
+        assert!(!dashboard.typed(keyboard::Typed::Paste("\"C:\\Games\\Tern\\tern.exe\"")));
     }
 
     #[test]

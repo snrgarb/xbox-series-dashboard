@@ -143,6 +143,8 @@ pub enum Typed<'a> {
     /// Characters, as typed: in at the caret in their own case, whatever Shift says. Control characters are
     /// left out.
     Text(&'a str),
+    /// Text from the clipboard: its first line, control characters left out, in at the caret up to the limit.
+    Paste(&'a str),
     /// The Backspace key: deletes before the caret.
     Backspace,
 }
@@ -322,7 +324,8 @@ impl Board {
     }
 
     /// What a physical keyboard typed. Printable characters go in at the caret as typed and turn Shift off;
-    /// Backspace deletes before the caret. [`Outcome::Ignored`] when there was nothing printable in it.
+    /// Backspace deletes before the caret; Paste puts the clipboard's text in at the caret. [`Outcome::Ignored`]
+    /// when there was nothing printable in it.
     pub fn typed(&mut self, typed: Typed) -> Outcome {
         match typed {
             Typed::Text(text) => {
@@ -332,6 +335,18 @@ impl Board {
                 }
                 let went_in = printable.into_iter().filter(|&c| self.insert(c)).count();
                 self.shift = false;
+                if went_in > 0 {
+                    Outcome::Edited
+                } else {
+                    Outcome::Taken
+                }
+            }
+            Typed::Paste(text) => {
+                let pasted = pasted(text);
+                if pasted.is_empty() {
+                    return Outcome::Ignored;
+                }
+                let went_in = pasted.into_iter().filter(|&c| self.insert(c)).count();
                 if went_in > 0 {
                     Outcome::Edited
                 } else {
@@ -437,6 +452,12 @@ impl Board {
         self.text.remove(self.cursor);
         Outcome::Edited
     }
+}
+
+/// The text a paste puts in: its first line, with tabs and every other control character left out. Windows ends a
+/// copied line with a carriage return and a line feed, and Explorer's "Copy as path" is one line of its own.
+fn pasted(text: &str) -> Vec<char> {
+    text.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect()
 }
 
 /// The key a pad button stands for whether or not a key has focus: X backspace, Y space, LB and RB the caret, the
@@ -814,6 +835,36 @@ mod tests {
         assert_eq!(board.focus(), "Q");
         let mut empty = Board::new();
         assert_eq!(empty.typed(Typed::Backspace), Outcome::Taken);
+    }
+
+    #[test]
+    fn a_paste_goes_in_at_the_caret_without_its_newlines_or_control_characters() {
+        let mut board = Board::over("Hd");
+        board.press(Press { button: LeftBumper, repeat: false });
+        // The clipboard's first line: its tab gone, the line feed and what came after it not pasted.
+        assert_eq!(board.typed(Typed::Paste("a\tL o\r\nsecond line")), Outcome::Edited);
+        assert_eq!(board.state(false), "\"HaL o|d\" lower letters");
+        assert_eq!(board.text(), "HaL od");
+        // Nothing to paste, or only control characters: nothing happens.
+        assert_eq!(board.typed(Typed::Paste("")), Outcome::Ignored);
+        assert_eq!(board.typed(Typed::Paste("\r\n\t")), Outcome::Ignored);
+        assert_eq!(board.text(), "HaL od");
+    }
+
+    #[test]
+    fn a_paste_is_cut_to_the_fields_most() {
+        let long = "a".repeat(300);
+        let mut path = Board::new().limited(Some(260));
+        assert_eq!(path.typed(Typed::Paste(&long)), Outcome::Edited);
+        assert_eq!(path.len(), 260);
+        let mut name = Board::new().limited(Some(60));
+        assert_eq!(name.typed(Typed::Paste(&long)), Outcome::Edited);
+        assert_eq!(name.len(), 60);
+        // Full: the paste puts nothing in.
+        let mut full = Board::new().limited(Some(3));
+        assert_eq!(full.typed(Typed::Paste("abcd")), Outcome::Edited);
+        assert_eq!(full.typed(Typed::Paste("ef")), Outcome::Taken);
+        assert_eq!(full.text(), "abc");
     }
 
     #[test]
