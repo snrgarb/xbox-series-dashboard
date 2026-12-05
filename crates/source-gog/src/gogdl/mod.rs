@@ -166,10 +166,18 @@ fn safe_folder(base: &Path, name: &str) -> Option<PathBuf> {
     dir.parent().is_some_and(|parent| source_kit::same_folder(parent, base)).then_some(dir)
 }
 
+/// The folder gogdl makes under its `--path`: the build's `folder_name`, as `info` says it (`dl/managers/v2.py`
+/// 290). None where `info` gave none, so a Cancel before `goggame-<id>.info` would delete nothing.
+fn folder_name(info: &Value) -> Option<String> {
+    let name = info.get("folder_name")?.as_str()?.to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 /// Records where this install went, the folder gogdl makes there and whether it was there before this install
 /// started, so a Resume after the Dashboard has started again goes there too and a Cancel deletes only a folder this
 /// install made. The folder comes from gogdl's own `info` (`folder_name`); without one the record says only `base`, and
-/// a Cancel before `goggame-<id>.info` exists deletes nothing.
+/// a Cancel before `goggame-<id>.info` exists deletes nothing. A retry after a failed install that left its folder
+/// behind finds it there and records `existed: true`, so a Cancel of the retry deletes nothing and the leftover stays.
 fn remember(home: &Path, id: &str, base: &Path, folder: Option<&str>) -> std::io::Result<()> {
     let existed = folder.and_then(|name| safe_folder(base, name)).is_some_and(|dir| dir.is_dir());
     let record = match folder {
@@ -242,6 +250,9 @@ impl Gogdl {
 
     /// Downloads the game into `folder` (gogdl makes the game's own folder in it), its progress followed, then its
     /// set-up step. Unsupported where gogdl cannot be asked: Galaxy is, as before.
+    ///
+    /// gogdl's `info` is a network call, so it, the pending record it fills in and the download all start on a thread
+    /// of their own: this returns at once and nothing on a UI thread waits on gogdl. Their failures are logged.
     pub fn install(&self, id: &str, folder: Option<&Folder>) -> Result<(), Refusal> {
         let program = match self.ready() {
             Ok(program) => program,
@@ -254,18 +265,46 @@ impl Gogdl {
         if let Err(e) = fs::create_dir_all(&base) {
             return Err(Refusal::Failed(format!("{} could not be made: {e}", base.display())));
         }
-        // Where this install went and the folder gogdl makes there, for Cancel. `base` is shared with other games
-        // and Epic, so the folder is never found by comparing it with what was there before: the name is the one
-        // gogdl's own `info` says (`folder_name`), and whether that folder was there when this install started.
-        let name = self.folder_name(id);
-        if let Err(e) = remember(self.home(), id, &base, name.as_deref()) {
-            return Err(Refusal::Failed(format!("{} could not be written: {e}", self.pending_file(id).display())));
+        // Its place in the Queue is held from now, so the Queue follows it while gogdl's `info` is asked.
+        if let Err(why) = self.downloads.reserve(id) {
+            return Err(Refusal::Failed(why));
         }
         eprintln!("{LOG}: {id}: installing into {}", base.display());
-        self.run_download(program, id, &base)
+        let me = self.clone();
+        let game = id.to_string();
+        std::thread::spawn(move || {
+            // Where this install went and the folder gogdl makes there, for Cancel. `base` is shared with other games
+            // and Epic, so the folder is never found by comparing it with what was there before: the name is the one
+            // gogdl's own `info` says (`folder_name`), and whether that folder was there when this install started.
+            let info = me.info(&game);
+            let name = info.as_ref().and_then(folder_name);
+            match (&info, &name) {
+                (None, _) => eprintln!(
+                    "{LOG}: {game}: gogdl's info failed: the folder it makes is not recorded, so Cancel deletes nothing before the game's own .info exists"
+                ),
+                (_, None) => eprintln!(
+                    "{LOG}: {game}: gogdl's info gave no folder name: Cancel deletes nothing before the game's own .info exists"
+                ),
+                _ => {}
+            }
+            if let Err(e) = remember(me.home(), &game, &base, name.as_deref()) {
+                eprintln!("{LOG}: {game}: {} could not be written: {e}", me.pending_file(&game).display());
+            }
+            if let Err(why) = me.run_download(program, &game, &base, info, true) {
+                eprintln!("{LOG}: {game}: {why}");
+            }
+        });
+        Ok(())
     }
 
-    fn run_download(&self, program: PathBuf, id: &str, base: &Path) -> Result<(), Refusal> {
+    fn run_download(
+        &self,
+        program: PathBuf,
+        id: &str,
+        base: &Path,
+        info: Option<Value>,
+        reserved: bool,
+    ) -> Result<(), Refusal> {
         let support = self.home().join("support").join(id);
         let args = vec![
             "--auth-config-path".into(),
@@ -284,15 +323,19 @@ impl Gogdl {
         ];
         let me = self.clone();
         let (game, base_dir) = (id.to_string(), base.to_path_buf());
-        let finish = move || me.finished(&game, &base_dir);
+        let finish = move || me.finished(&game, &base_dir, info);
         let run = Run { program, args, env: self.env(), parse, finish: Box::new(finish) };
-        self.downloads.start(id, run).map_err(Refusal::Failed)
+        if reserved {
+            self.downloads.start_reserved(id, run).map_err(Refusal::Failed)
+        } else {
+            self.downloads.start(id, run).map_err(Refusal::Failed)
+        }
     }
 
     /// The download ended well: its folder found, its set-up step run, and the game recorded as the Dashboard's.
-    fn finished(&self, id: &str, base: &Path) -> Result<(), String> {
+    fn finished(&self, id: &str, base: &Path, info: Option<Value>) -> Result<(), String> {
         let dir = game_folder(base, id).ok_or(format!("no folder under {} holds goggame-{id}.info", base.display()))?;
-        self.set_up(id, &dir);
+        self.set_up(id, &dir, info.as_ref());
         set_installed(self.home(), id, Some(&dir)).map_err(|e| format!("installed.json: {e}"))?;
         let _ = fs::remove_file(self.pending_file(id));
         eprintln!("{LOG}: {id}: installed in {}", dir.display());
@@ -303,7 +346,7 @@ impl Gogdl {
     /// program is started as it is; one Windows refuses without an administrator's say (error 740) is started again
     /// through PowerShell's `Start-Process -Verb RunAs`, which puts Windows' permission prompt up. A step that fails
     /// is said, and the game is installed all the same, as Heroic does.
-    fn set_up(&self, id: &str, dir: &Path) {
+    fn set_up(&self, id: &str, dir: &Path, info: Option<&Value>) {
         let manifest = self.home().join("heroic_gogdl").join("manifests").join(id);
         let Some(manifest) = read_json(&manifest) else {
             eprintln!("{LOG}: {id}: set-up: no manifest at {}, so no set-up step", manifest.display());
@@ -319,7 +362,8 @@ impl Gogdl {
         let support = self.home().join("support").join(id);
         if manifest.get("scriptInterpreter").and_then(Value::as_bool) == Some(true) {
             let Some(isi) = self.script_interpreter() else { return };
-            let info = self.info(id);
+            // `install` already asked for this; only a Resume has none to hand.
+            let info = info.cloned().or_else(|| self.info(id));
             let text = |key: &str| info.as_ref().and_then(|info| info.get(key)?.as_str()).unwrap_or("").to_string();
             for product in products {
                 let product = product.get("productId").and_then(Value::as_str).unwrap_or(id);
@@ -401,13 +445,6 @@ impl Gogdl {
         lines.iter().rev().find_map(|line| serde_json::from_str::<Value>(line).ok().filter(Value::is_object))
     }
 
-    /// The folder gogdl makes under its `--path`: the build's `folder_name`, as `info` says it (`dl/managers/v2.py`
-    /// 290). None where `info` cannot be asked, so a Cancel before `goggame-<id>.info` would delete nothing.
-    fn folder_name(&self, id: &str) -> Option<String> {
-        let name = self.info(id)?.get("folder_name")?.as_str()?.to_string();
-        (!name.is_empty()).then_some(name)
-    }
-
     /// Pause stops gogdl, which keeps `.gogdl-resume` in the game's folder; Resume runs the same download again;
     /// Cancel stops it and deletes what it made.
     pub fn steer(&self, id: &str, steer: Steer) -> Result<(), Refusal> {
@@ -426,7 +463,7 @@ impl Gogdl {
                     return Ok(());
                 }
                 let program = self.ready().map_err(Refusal::Failed)?;
-                self.run_download(program, id, &base)
+                self.run_download(program, id, &base, None, false)
             }
             Steer::Cancel => {
                 let (home, game) = (self.home().to_path_buf(), id.to_string());

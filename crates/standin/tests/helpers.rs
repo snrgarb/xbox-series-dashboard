@@ -116,6 +116,41 @@ fn epic_through_the_stand_in_legendary_installs_pauses_resumes_cancels_uninstall
 }
 
 #[test]
+fn gog_install_returns_at_once_without_waiting_on_its_info() {
+    let dir = scratch();
+    let dir = dir.path();
+    let program = helper(dir, "gogdl");
+    let home = dir.join("gogdl");
+    // `info` answers as slowly as a network round trip can: an install must not be held up by it.
+    let env = vec![
+        ("STANDIN_HELPER_STEP_MS".to_string(), OsString::from("40")),
+        ("STANDIN_INFO_DELAY_MS".to_string(), OsString::from("3000")),
+    ];
+    let games = dir.join("games");
+    let route = source_kit::HelperRoute::fixed(program, home.clone(), env, games.clone());
+    let root = dir.join("gog");
+    source_gog::fixture::write(&root, &source_gog::fixture::Fixture::standard()).unwrap();
+    source_gog::gogdl::standin::write_auth(&home.join("auth.json")).unwrap();
+    let gog = source_gog::Gog::at(Some(root)).with_gogdl(route);
+    let installer = gog.installer().unwrap();
+    let library = gog.read().unwrap().unwrap().library;
+    let game = library.games.iter().find(|g| g.name == "Pewter Isles" && !g.installed).unwrap().clone();
+    let folder = installer.folders().into_iter().next().unwrap();
+
+    let began = std::time::Instant::now();
+    installer.install(&game, Some(&folder), &mut Nothing).unwrap();
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_millis(1500), "install waited {waited:?} on gogdl's info");
+
+    // It does get going once `info` answers; cancel it so the test leaves nothing behind.
+    let downloading = || matches!(state(gog.installs()), Some(InstallState::Downloading { done, .. }) if done > 0);
+    assert!(soon(downloading), "{:?}", gog.installs());
+    installer.steer(&game, Steer::Cancel, &mut Nothing).unwrap();
+    assert!(soon(|| gog.installs() == Some(Vec::new())));
+    assert!(!games.join("Pewter Isles").exists());
+}
+
+#[test]
 fn gog_through_the_stand_in_gogdl_downloads_pauses_resumes_cancels_sets_up_and_uninstalls() {
     let dir = scratch();
     let dir = dir.path();

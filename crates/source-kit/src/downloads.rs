@@ -79,6 +79,8 @@ struct Download {
     stopper: Option<Stopper>,
     asked: Option<Asked>,
     error: Option<String>,
+    /// Held in the Queue while the install gets ready (a helper's `info`) and before its job is started.
+    pending: bool,
 }
 
 impl Download {
@@ -145,18 +147,62 @@ impl Downloads {
         self.map().get(id).is_some_and(|download| download.phase == Phase::Paused)
     }
 
+    /// Holds the game's place in the Queue while its install gets ready (a helper's `info`) and before its job is
+    /// started, so the Queue follows it from the moment Install is pressed. Refused while one runs.
+    pub fn reserve(&self, id: &str) -> Result<(), String> {
+        let mut map = self.map();
+        if let Some(download) = map.get(id) {
+            if download.stopper.is_some() || download.phase == Phase::Finishing || download.pending {
+                return Err("it is already under way".into());
+            }
+        }
+        let download = map.entry(id.to_string()).or_default();
+        download.pending = true;
+        download.asked = None;
+        download.error = None;
+        Ok(())
+    }
+
     /// Starts the game's job, or runs a paused one again (its bytes carried on). Refused while one runs.
     pub fn start(&self, id: &str, run: Run) -> Result<(), String> {
-        let log = self.log;
         let mut map = self.map();
         let download = map.entry(id.to_string()).or_default();
         if download.stopper.is_some() || download.phase == Phase::Finishing {
             return Err("it is already under way".into());
         }
+        self.launch(id, run, download)
+    }
+
+    /// Starts the job a [`reserve`](Self::reserve) held the game for. Refused, with nothing started, when the Queue
+    /// cancelled it while the install was getting ready: its cleanup is done instead.
+    pub fn start_reserved(&self, id: &str, run: Run) -> Result<(), String> {
+        let log = self.log;
+        let mut map = self.map();
+        let cancelled = map.get(id).is_some_and(|download| matches!(download.asked, Some(Asked::Cancel(_))));
+        if cancelled {
+            let download = map.remove(id).unwrap_or_default();
+            drop(map);
+            if let Some(Asked::Cancel(cleanup)) = download.asked {
+                cleanup();
+            }
+            eprintln!("{log}: {id}: cancelled before it started, and what it fetched deleted");
+            return Err("it was cancelled before it started".into());
+        }
+        let Some(download) = map.get_mut(id) else {
+            return Err("it was cancelled before it started".into());
+        };
+        if !download.pending || download.stopper.is_some() || download.phase == Phase::Finishing {
+            return Err("it is already under way".into());
+        }
+        self.launch(id, run, download)
+    }
+
+    /// Starts the job for `download`, its place in the Queue already held.
+    fn launch(&self, id: &str, run: Run, download: &mut Download) -> Result<(), String> {
         let wake = || {};
         let job = Job::start_with(&run.program, &run.args, &run.env, wake)
             .map_err(|e| format!("{} could not be started: {e}", run.program.display()))?;
-        eprintln!("{log}: {id}: started (pid {}): {}", job.pid(), run.args.join(" "));
+        eprintln!("{}: {id}: started (pid {}): {}", self.log, job.pid(), run.args.join(" "));
         download.before = download.done();
         download.base = download.before;
         download.run_done = 0;
@@ -165,8 +211,9 @@ impl Downloads {
         download.error = None;
         download.stopper = Some(job.stopper());
         download.asked = None;
-        drop(map);
-        let (downloads, id, parse, finish) = (self.clone(), id.to_string(), run.parse, run.finish);
+        download.pending = false;
+        let (downloads, id) = (self.clone(), id.to_string());
+        let Run { parse, finish, .. } = run;
         std::thread::spawn(move || downloads.follow(&id, job, parse, finish));
         Ok(())
     }
@@ -278,6 +325,11 @@ impl Downloads {
         let download = map.get_mut(id).ok_or("it has no download here")?;
         if download.phase == Phase::Finishing {
             return Err("its download is done and its set-up is running".into());
+        }
+        if download.pending {
+            // Its helper has not started yet: the install's own thread does the cleanup when it gets here.
+            download.asked = Some(Asked::Cancel(cleanup));
+            return Ok(());
         }
         match download.stopper.clone() {
             Some(stopper) => {
