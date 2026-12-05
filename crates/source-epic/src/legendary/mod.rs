@@ -353,8 +353,14 @@ impl Legendary {
             }
             Steer::Cancel => {
                 let (home, app) = (self.home().to_path_buf(), app_name.to_string());
-                let base = self.paused_base(app_name).unwrap_or_else(|| self.route.games.clone());
-                let cleanup = move || cancelled(&home, &app, &base);
+                let base = self.paused_base(app_name);
+                let cleanup = move || match base {
+                    Some(base) => cancelled(&home, &app, Some(&base)),
+                    None => {
+                        eprintln!("{LOG}: {app}: no record of the folder its install went to: nothing deleted");
+                        cancelled(&home, &app, None);
+                    }
+                };
                 self.downloads.cancel(app_name, Box::new(cleanup)).map_err(Refusal::Failed)
             }
         }
@@ -410,14 +416,39 @@ fn base_file(home: &Path, app_name: &str) -> PathBuf {
     home.join("tmp").join(format!("{app_name}.dashboard-base"))
 }
 
+/// The folder legendary names under `base`, where `name` is one normal path component and no more: a folder it made
+/// there, never something else reached through `..`, an absolute path, a drive or a separator. None for anything else.
+fn safe_folder(base: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', '\0', ':']) {
+        return None;
+    }
+    let mut components = Path::new(name).components();
+    let Some(std::path::Component::Normal(part)) = components.next() else { return None };
+    if components.next().is_some() {
+        return None;
+    }
+    let dir = base.join(part);
+    dir.parent().is_some_and(|parent| source_kit::same_folder(parent, base)).then_some(dir)
+}
+
 /// What an install cancelled leaves deleted: its folder (made by legendary under `base`, named as
-/// [`folder_name`] says), its resume file (`core.py` 1614), and where it was going. legendary keeps no record of an
-/// install that never finished, so there is none to remove.
-fn cancelled(home: &Path, app_name: &str, base: &Path) {
-    let dir = base.join(folder_name(home, app_name));
-    if dir.is_dir() && !installed(home).iter().any(|game| game.app_name == app_name) {
-        if let Err(e) = fs::remove_dir_all(&dir) {
-            eprintln!("{LOG}: {app_name}: {} could not be deleted: {e}", dir.display());
+/// [`folder_name`] says), and nothing where that name is not one folder under `base`; its resume file (`core.py`
+/// 1614) and where it was going are deleted all the same. legendary keeps no record of an install that never
+/// finished, so there is none to remove.
+fn cancelled(home: &Path, app_name: &str, base: Option<&Path>) {
+    if let Some(base) = base {
+        let name = folder_name(home, app_name);
+        match safe_folder(base, &name) {
+            Some(dir) if dir.is_dir() && !installed(home).iter().any(|game| game.app_name == app_name) => {
+                if let Err(e) = fs::remove_dir_all(&dir) {
+                    eprintln!("{LOG}: {app_name}: {} could not be deleted: {e}", dir.display());
+                }
+            }
+            Some(_) => {}
+            None => eprintln!(
+                "{LOG}: {app_name}: {name:?} is not one folder legendary made under {}: nothing deleted",
+                base.display()
+            ),
         }
     }
     let _ = fs::remove_file(home.join("tmp").join(format!("{app_name}.resume")));
@@ -564,6 +595,48 @@ mod tests {
         let none =
             "[cli] INFO: Download size is 0, the game is either already up to date or has not changed. Exiting...";
         assert_eq!(parse(none), Line::Other);
+    }
+
+    #[test]
+    fn a_cancelled_install_deletes_only_its_own_folder_under_the_base() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        standin::write_library(home).unwrap();
+        let base = home.join("games");
+        let dir = base.join("Zinnia Gate");
+        let other = base.join("Someone Else's");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        cancelled(home, standin::APP_NAME, Some(&base));
+        assert!(!dir.exists(), "the install's own folder goes");
+        assert!(other.exists(), "another folder in the shared base survives");
+
+        // No record of the folder the install went to: nothing is deleted.
+        fs::create_dir_all(&dir).unwrap();
+        cancelled(home, standin::APP_NAME, None);
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn a_folder_name_that_is_not_one_normal_component_is_rejected() {
+        let base = Path::new("C:\\Games");
+        assert_eq!(safe_folder(base, "Zinnia Gate"), Some(base.join("Zinnia Gate")));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            r"..\escape",
+            "sub/dir",
+            r"sub\dir",
+            r"C:\evil",
+            "C:evil",
+            r"\\server\share",
+            "/root",
+        ] {
+            assert_eq!(safe_folder(base, bad), None, "{bad:?}");
+        }
     }
 
     #[test]

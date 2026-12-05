@@ -31,7 +31,6 @@
 pub mod library;
 pub mod standin;
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -147,16 +146,9 @@ fn game_folder(base: &Path, id: &str) -> Option<PathBuf> {
     dirs.into_iter().find(|dir| dir.join(&info).is_file())
 }
 
-fn subfolders(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+/// Where a download's pending record is kept: what it went into.
+fn pending_file(home: &Path, id: &str) -> PathBuf {
+    home.join("pending").join(format!("{id}.json"))
 }
 
 /// GOG's route through gogdl: where it is and what it has under way.
@@ -217,7 +209,7 @@ impl Gogdl {
     }
 
     fn pending_file(&self, id: &str) -> PathBuf {
-        self.home().join("pending").join(format!("{id}.json"))
+        pending_file(self.home(), id)
     }
 
     /// Downloads the game into `folder` (gogdl makes the game's own folder in it), its progress followed, then its
@@ -234,8 +226,9 @@ impl Gogdl {
         if let Err(e) = fs::create_dir_all(&base) {
             return Err(Refusal::Failed(format!("{} could not be made: {e}", base.display())));
         }
-        // What was in the folder before: what Cancel may delete is only what this install made.
-        let pending = json!({ "base": base.display().to_string(), "before": subfolders(&base) });
+        // Where this install went, for Cancel. Its folder is found by its own `goggame-<id>.info`, never by
+        // comparing `base` with what was there before: `base` is shared with other games and Epic.
+        let pending = json!({ "base": base.display().to_string() });
         if let Err(e) = write_json(&self.pending_file(id), &pending) {
             return Err(Refusal::Failed(format!("{} could not be written: {e}", self.pending_file(id).display())));
         }
@@ -400,23 +393,11 @@ impl Gogdl {
                 self.run_download(program, id, &base)
             }
             Steer::Cancel => {
-                let before: HashSet<String> = pending
-                    .as_ref()
-                    .and_then(|pending| pending.get("before")?.as_array().cloned())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|name| name.as_str().map(str::to_string))
-                    .collect();
-                let (home, game, pending_file) = (self.home().to_path_buf(), id.to_string(), self.pending_file(id));
+                let (home, game) = (self.home().to_path_buf(), id.to_string());
                 let cleanup = move || {
-                    for name in subfolders(&base).into_iter().filter(|name| !before.contains(name)) {
-                        let dir = base.join(name);
-                        if let Err(e) = fs::remove_dir_all(&dir) {
-                            eprintln!("{LOG}: {game}: {} could not be deleted: {e}", dir.display());
-                        }
-                    }
+                    cancel_folder(&home, &game);
                     forget(&home, &game);
-                    let _ = fs::remove_file(pending_file);
+                    let _ = fs::remove_file(pending_file(&home, &game));
                 };
                 self.downloads.cancel(id, Box::new(cleanup)).map_err(Refusal::Failed)
             }
@@ -448,6 +429,27 @@ impl Gogdl {
             eprintln!("{LOG}: {game}: uninstalled from {}", dir.display());
         });
         Ok(())
+    }
+}
+
+/// What a cancelled download deletes: the one folder it made, found by the `goggame-<id>.info` only it holds. The
+/// pending record says where it went; without one that can be read, nothing is deleted, as what the download made is
+/// not known. Another game's folder, Epic's, or anything else in the shared folder is never looked at.
+fn cancel_folder(home: &Path, id: &str) {
+    let Some(record) = read_json(&pending_file(home, id)) else {
+        eprintln!("{LOG}: {id}: no readable pending record: nothing deleted");
+        return;
+    };
+    let Some(base) = record.get("base").and_then(Value::as_str).map(PathBuf::from) else {
+        eprintln!("{LOG}: {id}: the pending record has no folder: nothing deleted");
+        return;
+    };
+    let Some(dir) = game_folder(&base, id) else {
+        eprintln!("{LOG}: {id}: no folder under {} holds goggame-{id}.info: nothing deleted", base.display());
+        return;
+    };
+    if let Err(e) = fs::remove_dir_all(&dir) {
+        eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
     }
 }
 
@@ -516,6 +518,44 @@ mod tests {
                 Line::Error("Unable to proceed, Not enough disk space".into()),
             ]
         );
+    }
+
+    #[test]
+    fn cancel_deletes_only_the_downloads_own_folder_never_another_games() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let base = home.join("games");
+        let mine = base.join("Mine");
+        let other = base.join("Other");
+        fs::create_dir_all(&mine).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(mine.join("goggame-42.info"), "").unwrap();
+        // Another game finished after this download's record was written: its folder holds its own info file.
+        fs::write(other.join("goggame-43.info"), "").unwrap();
+        write_json(&pending_file(home, "42"), &json!({ "base": base.display().to_string() })).unwrap();
+
+        cancel_folder(home, "42");
+        assert!(!mine.exists(), "the download's own folder goes");
+        assert!(other.exists(), "another game's folder, there after the record, survives");
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_pending_record_deletes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let base = home.join("games");
+        let mine = base.join("Mine");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("goggame-42.info"), "").unwrap();
+
+        // No record at all: where the download went is not known.
+        cancel_folder(home, "42");
+        assert!(mine.exists());
+        // A record that cannot be read says no more.
+        fs::create_dir_all(home.join("pending")).unwrap();
+        fs::write(pending_file(home, "42"), "{ not json").unwrap();
+        cancel_folder(home, "42");
+        assert!(mine.exists());
     }
 
     #[test]
