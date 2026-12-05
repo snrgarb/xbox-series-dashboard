@@ -184,6 +184,12 @@ pub trait Page {
         false
     }
 
+    /// Whether the page takes text from a physical keyboard now (`typed`): text entry, and Search. The clipboard is
+    /// read for a Paste only where one does.
+    fn takes_text(&self) -> bool {
+        false
+    }
+
     /// A button of the pad that `press` was just given is down (`down`), or was let go: for what is drawn only
     /// while a button is held, as a key of the Console keyboard is. A keyboard's key and a test's `press` tell
     /// of neither.

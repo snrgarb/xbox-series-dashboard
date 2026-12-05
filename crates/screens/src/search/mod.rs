@@ -333,6 +333,10 @@ impl Page for Search {
         true
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
     fn pad(&mut self, button: Button, down: bool) {
         if down && self.up {
             self.board.hold(button);

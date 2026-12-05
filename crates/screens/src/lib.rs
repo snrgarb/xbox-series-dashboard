@@ -1777,6 +1777,13 @@ impl Dashboard {
         self.pages.depth()
     }
 
+    /// Whether text entry is open: a page that takes text has the pad (Search, a TextEntry), or Discord's reply box
+    /// is over the Guide. The clipboard is read for a Paste only then.
+    pub fn text_entry_open(&self) -> bool {
+        (self.writing.is_some() && self.guide.is_open())
+            || (self.page_has_pad() && self.pages.top().is_some_and(|page| page.takes_text()))
+    }
+
     /// The game, by its id in the library database, whose whole list of achievements an Achievements page that is
     /// up shows (docs/spec/achievements-page.md). Whoever has the database reads it and gives it with
     /// [`Dashboard::set_achievements`] as the page opens, and again as its icons come in or the library changes.
@@ -2939,6 +2946,16 @@ mod tests {
     fn a_paste_with_nothing_taking_text_does_nothing() {
         let mut dashboard = Dashboard::new(fake_library());
         assert!(!dashboard.typed(keyboard::Typed::Paste("\"C:\\Games\\Tern\\tern.exe\"")));
+    }
+
+    #[test]
+    fn text_entry_is_open_only_where_a_page_takes_text() {
+        let mut dashboard = Dashboard::new(fake_library());
+        assert!(!dashboard.text_entry_open(), "Home takes no text");
+        dashboard.open_page(Open::Search);
+        assert!(dashboard.text_entry_open(), "Search takes text");
+        dashboard.close_page();
+        assert!(!dashboard.text_entry_open(), "and Home takes none again");
     }
 
     #[test]

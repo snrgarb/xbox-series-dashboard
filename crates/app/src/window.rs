@@ -384,14 +384,20 @@ fn pressed(key: &Key, text: Option<&str>, modifiers: ModifiersState, repeat: boo
         // Esc is B, and at Home with nothing open it is the way out.
         Key::Named(NamedKey::Escape) => Button::B,
         _ => {
-            // Ctrl+V and Shift+Insert paste. Ctrl+V comes as "v" or as the control character it sends.
+            // Ctrl+V and Shift+Insert paste. Ctrl+V comes as "v" or as the control character it sends. A Paste key
+            // held down pastes once: its repeats are ignored.
             let v = text == Some("\u{16}")
                 || matches!(key, Key::Character(chars) if chars.as_str().eq_ignore_ascii_case("v") || chars.as_str() == "\u{16}");
-            if modifiers.control_key() && v || modifiers.shift_key() && matches!(key, Key::Named(NamedKey::Insert)) {
+            if !repeat
+                && (modifiers.control_key() && v
+                    || modifiers.shift_key() && matches!(key, Key::Named(NamedKey::Insert)))
+            {
                 return Some(Pressed::Paste);
             }
-            // No other Ctrl or Alt chord types anything.
-            if modifiers.control_key() || modifiers.alt_key() {
+            // A lone Ctrl or Alt chord types nothing. Ctrl and Alt together are AltGr to Windows: its text is typed,
+            // as "@" and "\\" are on a German keyboard.
+            let altgr = modifiers.control_key() && modifiers.alt_key();
+            if (modifiers.control_key() || modifiers.alt_key()) && !altgr {
                 return None;
             }
             // Any other key is what it types, Space among them. Control characters are never forwarded, whatever
@@ -2459,14 +2465,22 @@ impl App {
                     Pressed::Text(text) => {
                         self.keys.push(KeyPress::Text(text));
                     }
-                    // An empty clipboard, or one another program holds open, pastes nothing.
-                    Pressed::Paste => match shell::clipboard::text() {
-                        Some(text) if !text.is_empty() => self.keys.push(KeyPress::Paste(text)),
-                        _ => {}
-                    },
+                    // An empty clipboard, or one another program holds open, pastes nothing. The clipboard is read
+                    // only where text entry takes its text; with none open Paste does nothing.
+                    Pressed::Paste => {
+                        if self.dashboard.text_entry_open() {
+                            if let Some(text) = shell::clipboard::text() {
+                                if !text.is_empty() {
+                                    self.keys.push(KeyPress::Paste(text));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            // A modifier held while the window lost focus comes back up nowhere: none are held until told again.
+            WindowEvent::Focused(false) => self.modifiers = ModifiersState::empty(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 state.config.width = size.width;
                 state.config.height = size.height;
@@ -2699,6 +2713,27 @@ mod tests {
             pressed(&Key::Named(NamedKey::Enter), None, none, false),
             Some(Pressed::Button { button: Button::A, repeat: false })
         );
+    }
+
+    #[test]
+    fn altgr_types_its_text_and_a_lone_ctrl_or_alt_chord_types_nothing() {
+        let ctrl = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+        let altgr = ctrl | alt;
+        // Windows reports AltGr as Ctrl+Alt: "@" and "\" are typed as the layout sends them.
+        assert_eq!(pressed(&Key::Character("@".into()), Some("@"), altgr, false), Some(Pressed::Text("@".into())));
+        assert_eq!(pressed(&Key::Character("\\".into()), Some("\\"), altgr, false), Some(Pressed::Text("\\".into())));
+        // A lone Ctrl or Alt chord still types nothing.
+        assert_eq!(pressed(&Key::Character("a".into()), Some("a"), ctrl, false), None);
+        assert_eq!(pressed(&Key::Character("a".into()), Some("a"), alt, false), None);
+    }
+
+    #[test]
+    fn a_held_paste_key_pastes_once() {
+        let ctrl = ModifiersState::CONTROL;
+        let shift = ModifiersState::SHIFT;
+        assert_eq!(pressed(&Key::Character("v".into()), None, ctrl, true), None);
+        assert_eq!(pressed(&Key::Named(NamedKey::Insert), None, shift, true), None);
     }
 
     #[test]
