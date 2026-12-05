@@ -5,8 +5,8 @@
 //! once that frame is out; if that changes anything the window is woken and takes a new snapshot. With an empty
 //! database (a first run) or no window to wake (`--screenshot`), they are read before anything is drawn.
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,6 +33,9 @@ pub struct Store {
     pending: bool,
     /// Hears from the thread that syncs when it is done, and whether it changed the database.
     synced: Option<Receiver<bool>>,
+    /// What the user is to be told once, as the Dashboard's own notifications are: the library could not be opened,
+    /// or a background thread stopped before it was done.
+    notices: Vec<String>,
     /// SteamGridDB's address: its own, or a test's (`--art-service`).
     art_service: String,
     /// The stores' own art online at a test's stand-in (`--store-art-service`), in place of their own.
@@ -98,6 +101,7 @@ fn open_library(args: &Args) -> (Library, Store) {
     let sources = crate::sources::all(args);
     let art_service = args.art_service.clone().unwrap_or_else(|| art::SERVICE.to_string());
     let store_art_service = args.store_art_service.clone();
+    let mut notices: Vec<String> = Vec::new();
     if let Some(path) = &args.library {
         let json = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let library: Library =
@@ -118,25 +122,51 @@ fn open_library(args: &Args) -> (Library, Store) {
                     let store = Store { database: Some(database), path, sources, art_service, ..Store::default() };
                     return dressed(library, Store { store_art_service, ..store });
                 }
-                Err(e) => eprintln!("library: {}: {e:#}", path.display()),
+                Err(e) => {
+                    eprintln!("library: {}: {e:#}", path.display());
+                    notices.push(library_notice(&e));
+                }
             }
         }
         let (library, database) = with_filters(library);
-        return dressed(library, Store { database, sources, art_service, store_art_service, ..Store::default() });
+        let store = Store { database, sources, art_service, store_art_service, notices, ..Store::default() };
+        return dressed(library, store);
     }
     let window = args.screenshot.is_none();
     let dir = args.data_dir.clone().or_else(|| if window { library::data_dir() } else { None });
     let path = dir.map(|dir| dir.join(library::FILE));
     let started = Instant::now();
     // Without a database the Dashboard still runs, on what the sources say now.
-    let mut database = path
-        .as_ref()
-        .and_then(|path| Database::open(path).map_err(|e| eprintln!("library: {}: {e:#}", path.display())).ok());
+    let mut on_file = false;
+    let mut database = match path.as_ref() {
+        Some(path) => {
+            let (database, notice) = open_database(path);
+            on_file = database.is_some();
+            notices.extend(notice);
+            database
+        }
+        None => None,
+    };
     if let Some(database) = &mut database {
         first_profile(database);
         game_pass_as_set(database);
     }
-    let stored = database.as_ref().and_then(|db| db.snapshot().ok()).filter(|library| !library.games.is_empty());
+    let stored = match database.as_ref().map(Database::snapshot) {
+        Some(Ok(library)) if !library.games.is_empty() => Some(library),
+        Some(Ok(_)) => None,
+        Some(Err(e)) => {
+            if let Some(path) = &path {
+                eprintln!("library: {}: {e:#}", path.display());
+            } else {
+                eprintln!("library: {e:#}");
+            }
+            notices.push(library_notice(&e));
+            database = None;
+            on_file = false;
+            None
+        }
+        None => None,
+    };
     if let Some(library) = &stored {
         let ms = started.elapsed().as_millis();
         eprintln!("library: {} games from the database in {ms} ms", library.games.len());
@@ -176,9 +206,36 @@ fn open_library(args: &Args) -> (Library, Store) {
     };
     // The marks the user makes (a favourite, a hidden game) go to the database the Library on screen came from.
     let (library, memory) = with_filters(library);
+    // Only a database that is the file's gets a path: the threads open it themselves, and one in memory must not
+    // be given the real file to write to.
+    let on_file = on_file && memory.is_none();
     let database = memory.or(database);
-    let path = path.unwrap_or_default();
-    dressed(library, Store { database, path, sources, pending, art_service, store_art_service, ..Store::default() })
+    let path = if on_file { path.unwrap_or_default() } else { PathBuf::new() };
+    let store = Store { database, path, sources, pending, art_service, store_art_service, notices, ..Store::default() };
+    dressed(library, store)
+}
+
+/// Opens the database at `path`, or gives why it couldn't be opened, in the user's words, for the notification that
+/// tells them.
+fn open_database(path: &Path) -> (Option<Database>, Option<String>) {
+    match Database::open(path) {
+        Ok(database) => (Some(database), None),
+        Err(e) => {
+            eprintln!("library: {}: {e:#}", path.display());
+            (None, Some(library_notice(&e)))
+        }
+    }
+}
+
+/// What the user is told when the library's file could not be used: whether its schema is newer than this build, or
+/// the file looks corrupt. The Dashboard runs on a library in memory meanwhile.
+fn library_notice(e: &anyhow::Error) -> String {
+    let why = if e.downcast_ref::<library::NewerSchema>().is_some() {
+        "its schema is newer than this build"
+    } else {
+        "the file looks corrupt"
+    };
+    format!("The library couldn't be opened: {why}. The Dashboard is running on a library in memory.")
 }
 
 /// The Store, with the Windows user's account picture read, and the Library as every snapshot it gives is: with
@@ -503,12 +560,28 @@ impl Store {
         if let Some(apps) = self.listed.as_ref().and_then(|listed| listed.try_recv().ok()) {
             (self.store_apps, self.listed, changed) = (apps, None, true);
         }
-        // The sync is done, with news or none: only news is a new snapshot (the art lookup waits for either).
-        if let Some(news) = self.synced.as_ref().and_then(|synced| synced.try_recv().ok()) {
-            self.synced = None;
-            changed |= news;
+        // The sync is done, with news or none: only news is a new snapshot (the art lookup waits for either). A
+        // thread that stopped instead is a failure: it is not waited on for ever, and the user is told.
+        if let Some(synced) = self.synced.take() {
+            match synced.try_recv() {
+                Ok(news) => changed |= news,
+                Err(TryRecvError::Empty) => self.synced = Some(synced),
+                Err(TryRecvError::Disconnected) => {
+                    eprintln!("library: the thread that syncs stopped before it said what it changed");
+                    self.notices.push(
+                        "The library couldn't be updated in the background. The Dashboard is still showing what \
+                         it had."
+                            .to_string(),
+                    );
+                }
+            }
         }
         changed.then(|| self.snapshot()).flatten()
+    }
+
+    /// What the user is to be told once, as the Dashboard's own notifications are: the window takes these each turn.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Carries out a change Settings' Games & apps pages asked for. A program that is not there is refused, with
@@ -1089,9 +1162,55 @@ fn describe(change: &FilterChange, made: Option<i64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::{open, with_filters};
     use crate::Args;
 
+    #[test]
+    fn a_sync_thread_that_stopped_is_a_failure_the_user_is_told_of_once() {
+        let (sent, synced) = mpsc::channel();
+        drop(sent);
+        let mut store = super::Store { synced: Some(synced), ..super::Store::default() };
+        assert_eq!(store.changed(), None);
+        let notices = store.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("couldn't be updated"), "{notices:?}");
+        // Once: the receiver has gone, so a later turn has nothing to say about it again.
+        assert_eq!(store.changed(), None);
+        assert!(store.take_notices().is_empty());
+    }
+
+    #[test]
+    fn a_library_whose_schema_is_newer_than_this_build_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(library::FILE);
+        let version = {
+            let database = library::Database::open(&path).unwrap();
+            database.version().unwrap()
+        };
+        // The schema's version is the four bytes at offset 60 of the SQLite file's header.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(60)).unwrap();
+            file.write_all(&((version + 1) as u32).to_be_bytes()).unwrap();
+            file.flush().unwrap();
+        }
+        let (database, notice) = super::open_database(&path);
+        assert!(database.is_none());
+        assert!(notice.unwrap().contains("newer than this build"));
+    }
+
+    #[test]
+    fn a_corrupt_library_is_said_to_look_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(library::FILE);
+        std::fs::write(&path, b"this is not a SQLite database").unwrap();
+        let (database, notice) = super::open_database(&path);
+        assert!(database.is_none());
+        assert!(notice.unwrap().contains("looks corrupt"));
+    }
     #[test]
     fn a_library_from_no_database_is_given_the_built_in_filters() {
         let fake = screens::fake_library();
