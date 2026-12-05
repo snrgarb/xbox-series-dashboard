@@ -50,17 +50,20 @@ pub fn steer(
 
 /// Starts the App with this id, as it is: no Launch screen and no Play session, whatever is running
 /// (docs/spec/apps.md). The log says `apps: started Notepad: C:\Windows\System32\notepad.exe`. The App, if it was
-/// started, for the shell to follow until its window is in front.
-pub fn start_app(library: &Library, app: i64, addresses: &mut dyn Addresses) -> Option<model::App> {
+/// started, and the process ids the Dashboard itself started: an instance already running (one the user started, or
+/// a suspended Store app the activation resumed) is not the Dashboard's to end later.
+pub fn start_app(library: &Library, app: i64, addresses: &mut dyn Addresses) -> Option<(model::App, Vec<u32>)> {
     let Some(app) = library.apps.iter().find(|found| found.id == app) else {
         eprintln!("apps: no App {app} in the library: nothing started");
         return None;
     };
     let start = app.start();
-    match addresses.open(&start) {
-        Ok(()) => {
+    let before = shell::app::pids_of(app);
+    match addresses.start(&start) {
+        Ok(pids) => {
+            let started = pids.into_iter().filter(|pid| !before.contains(pid)).collect();
             eprintln!("apps: started {}: {start}", app.name);
-            Some(app.clone())
+            Some((app.clone(), started))
         }
         Err(why) => {
             eprintln!("apps: nothing took {start} ({why}): {} isn't started", app.name);
