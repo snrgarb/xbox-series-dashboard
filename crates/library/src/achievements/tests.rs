@@ -419,7 +419,7 @@ fn the_thread_sends_the_read_then_an_unlock_while_the_game_runs() {
     let wait_for = |what: &dyn Fn(&Update) -> bool| {
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
-            if let Some(update) = handle.take().filter(|u| what(u)) {
+            if let Some(update) = handle.take().ok().flatten().filter(|u| what(u)) {
                 return update;
             }
             std::thread::sleep(Duration::from_millis(50));

@@ -1959,6 +1959,12 @@ impl ApplicationHandler for App {
                 self.look_at_storage();
             }
         }
+        // The library couldn't be opened, or a background thread stopped: the user is told, as of a change refused.
+        for notice in self.store.take_notices() {
+            self.dashboard.notify(&notice);
+            self.stale = true;
+            self.overlay_stale = true;
+        }
         if self.store.storage_wanted() {
             self.look_at_storage();
         }

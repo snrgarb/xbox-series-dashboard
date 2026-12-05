@@ -17,7 +17,7 @@
 //! Totals are this PC's, as the Bundle's are, not a Profile's own: every Profile shows the same.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use model::achievement::{
     nearest_locked, Achievement, AchievementSource, Achievements, GameProgress, Totals, Unlock, RECENT,
 };
 use model::Library;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use crate::art::cache::{escape, extension};
 use crate::art::steamgriddb::{self, retry_after, transport, Error};
@@ -163,7 +163,7 @@ impl Database {
     /// icons and whether it is unlocked and when, keeping the rarity it had; one the store no longer lists goes.
     /// Gives those newly unlocked, as kept, rarity and all.
     pub fn put_achievements(&mut self, game: i64, read: &[Achievement]) -> Result<Vec<Achievement>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before: HashMap<String, bool> = {
             let mut rows = tx.prepare("SELECT key, unlocked IS NOT NULL FROM achievements WHERE game = ?1")?;
             let rows = rows.query_map([game], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -220,7 +220,7 @@ impl Database {
     /// Keeps how rare the game's achievements are, as its store has just said (by each achievement's key, any case),
     /// and that it was asked at `now`; with `None`, the store had no figures for it: only that it was asked.
     pub fn set_rarity(&mut self, game: i64, rarity: Option<&HashMap<String, f64>>, now: u64) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(rarity) = rarity {
             let lower: HashMap<String, f64> = rarity.iter().map(|(k, v)| (k.to_lowercase(), *v)).collect();
             let keys: Vec<String> = {
@@ -497,26 +497,46 @@ pub struct Handle {
     updates: Receiver<Update>,
 }
 
+/// The thread that sends a [`Handle`]'s updates has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disconnected;
+
 impl Handle {
     pub fn ask(&self, ask: Ask) {
         let _ = self.asks.send(ask);
     }
 
-    /// Everything the thread has said since this was last asked, as one: every unlock in turn, the latest snapshot.
-    pub fn take(&self) -> Option<Update> {
+    /// Everything the thread has said since this was last asked, as one: every unlock in turn, the latest snapshot;
+    /// an error when the thread that sends them has stopped.
+    pub fn take(&self) -> Result<Option<Update>, Disconnected> {
         let mut all: Option<Update> = None;
-        while let Ok(update) = self.updates.try_recv() {
-            let mut so_far = all.take().unwrap_or_default();
-            so_far.unlocked.extend(update.unlocked);
-            so_far.library = update.library.or(so_far.library);
-            for game in update.icons {
-                if !so_far.icons.contains(&game) {
-                    so_far.icons.push(game);
+        loop {
+            match self.updates.try_recv() {
+                Ok(update) => {
+                    let mut so_far = all.take().unwrap_or_default();
+                    so_far.unlocked.extend(update.unlocked);
+                    so_far.library = update.library.or(so_far.library);
+                    for game in update.icons {
+                        if !so_far.icons.contains(&game) {
+                            so_far.icons.push(game);
+                        }
+                    }
+                    all = Some(so_far);
                 }
+                Err(TryRecvError::Empty) => return Ok(all),
+                // What it said just before it stopped is taken; the next look finds it gone.
+                Err(TryRecvError::Disconnected) if all.is_some() => return Ok(all),
+                Err(TryRecvError::Disconnected) => return Err(Disconnected),
             }
-            all = Some(so_far);
         }
-        all
+    }
+
+    /// A handle for a thread that has already stopped: what a store holds until it is told.
+    #[doc(hidden)]
+    pub fn stopped() -> Self {
+        let (asks, _) = mpsc::channel();
+        let (_, updates) = mpsc::channel();
+        Self { asks, updates }
     }
 }
 
@@ -561,25 +581,13 @@ fn follow(
     let mut dirty = false;
     let mut icons: Vec<i64> = Vec::new();
     let mut sent = Instant::now();
-    loop {
-        let wait = if follower.has_work() {
-            GAP
-        } else if follower.watching() {
-            WATCH
-        } else {
-            Duration::from_secs(3600)
-        };
-        match asked.recv_timeout(wait) {
-            Ok(ask) => {
-                dirty |= ask == Ask::ReadAll;
-                follower.ask(db, ask, crate::now())?;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        }
-        while let Ok(ask) = asked.try_recv() {
+    crate::threads::follow("achievements", asked, |asked, ask| {
+        // The ask that woke it, and any that came while it was busy with the last.
+        let mut next = ask;
+        while let Some(ask) = next {
             dirty |= ask == Ask::ReadAll;
             follower.ask(db, ask, crate::now())?;
+            next = asked.try_recv().ok();
         }
         let unlocked = follower.look(db)?;
         let worked = follower.work(db, crate::now())?;
@@ -594,13 +602,21 @@ fn follow(
             let library = if !unlocked.is_empty() || dirty { Some(db.snapshot()?) } else { None };
             let update = Update { unlocked, library, icons: std::mem::take(&mut icons) };
             if send.send(update).is_err() {
-                return Ok(());
+                return Ok(None);
             }
             dirty = false;
             sent = Instant::now();
             wake();
         }
-    }
+        let wait = if follower.has_work() {
+            GAP
+        } else if follower.watching() {
+            WATCH
+        } else {
+            Duration::from_secs(3600)
+        };
+        Ok(Some(wait))
+    })
 }
 
 /// What one piece of work online did.

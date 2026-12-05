@@ -41,18 +41,36 @@ pub mod profiles;
 pub mod queue;
 pub mod refresh;
 pub mod sources;
+mod threads;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use model::{Game, Library, PlaySession};
 use rusqlite::types::ToSql;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 /// The database's file name in the data folder.
 pub const FILE: &str = "library.db";
+
+/// A database whose schema is newer than this build knows: it is left as it is, and the user is told to update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewerSchema {
+    /// The version the file is at.
+    pub version: usize,
+    /// The newest version this build knows.
+    pub ours: usize,
+}
+
+impl std::fmt::Display for NewerSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the database is version {}, newer than this program's {}", self.version, self.ours)
+    }
+}
+
+impl std::error::Error for NewerSchema {}
 
 /// The setting that holds a source's signed-in user is `<source>.user`.
 const USER: &str = "user";
@@ -187,7 +205,7 @@ impl Database {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
         }
-        let mut database = Self::set_up(Connection::open(path)?)?;
+        let mut database = Self::set_up(Connection::open(path)?, true)?;
         database.art = path.parent().map(art::ArtDir::under);
         database.folder = path.parent().map(Path::to_path_buf);
         Ok(database)
@@ -205,25 +223,33 @@ impl Database {
 
     /// A database that lives in memory and goes with the value: for tests.
     pub fn in_memory() -> Result<Self> {
-        Self::set_up(Connection::open_in_memory()?)
+        Self::set_up(Connection::open_in_memory()?, false)
     }
 
-    fn set_up(mut conn: Connection) -> Result<Self> {
+    fn set_up(mut conn: Connection, wal: bool) -> Result<Self> {
         // The sync runs on its own connection on another thread: a write waits for the other's rather than failing.
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let version = version(&conn)?;
         if version > MIGRATIONS.len() {
-            bail!("the database is version {version}, newer than this program's {}", MIGRATIONS.len());
+            return Err(NewerSchema { version, ours: MIGRATIONS.len() }.into());
         }
         for (done, migration) in MIGRATIONS.iter().enumerate().skip(version) {
-            let tx = conn.transaction()?;
+            // The migration may write, so it takes the write lock at once: a deferred transaction that reads first
+            // and then writes fails with SQLITE_BUSY without waiting, however long the busy timeout is.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(migration)?;
             tx.pragma_update(None, "user_version", done as i64 + 1)?;
             tx.commit()?;
         }
         // A database from before the launchers had filters gains them.
         filters::sync_launchers(&conn)?;
+        // One file, several connections (the UI, the Queue's thread, achievements): WAL lets a snapshot read while
+        // the other connection writes, and a write waits for the other's through the busy timeout. A database in
+        // memory has no journal to write, and its mode stays `memory`.
+        if wal {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         Ok(Self { conn, art: None, folder: None })
     }
 
@@ -273,7 +299,7 @@ impl Database {
             game_pass: bool,
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut known: HashMap<String, Known> = HashMap::new();
         {
             let mut by_id: HashMap<i64, String> = HashMap::new();
@@ -662,7 +688,7 @@ impl Database {
     /// The game's window is up: a Play session starts at `now`, and the game was last played now. Gives the
     /// session's id, for `session_ended`.
     pub fn session_started(&mut self, game: i64, now: u64) -> Result<i64> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO play_sessions (game, started) VALUES (?1, ?2)", params![game, now as i64])?;
         let session = tx.last_insert_rowid();
         tx.execute("UPDATE games SET last_played = MAX(last_played, ?2) WHERE id = ?1", params![game, now as i64])?;
@@ -673,7 +699,7 @@ impl Database {
     /// The game ended at `now`: the session gets its end, and the game its whole minutes of play. A session that
     /// has ended already is left alone.
     pub fn session_ended(&mut self, session: i64, now: u64) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let open: Option<(i64, i64)> = tx
             .query_row("SELECT game, started FROM play_sessions WHERE id = ?1 AND ended IS NULL", [session], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1160,6 +1186,51 @@ mod tests {
         let db = Database::open(&path).unwrap();
         assert_eq!(db.version().unwrap(), MIGRATIONS.len());
         assert_eq!(db.snapshot().unwrap(), first);
+    }
+
+    #[test]
+    fn a_database_file_is_in_wal_mode_and_one_in_memory_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mode =
+            |db: &Database| -> String { db.conn.pragma_query_value(None, "journal_mode", |row| row.get(0)).unwrap() };
+        assert_eq!(mode(&Database::open(&path).unwrap()).to_lowercase(), "wal", "a file's, for several connections");
+        assert_ne!(mode(&Database::in_memory().unwrap()).to_lowercase(), "wal", "one in memory has no journal");
+    }
+
+    /// A transaction that reads and then writes waits for another connection's read instead of failing at once with
+    /// SQLITE_BUSY: a deferred one that already holds a read lock cannot be given the write lock, busy timeout or
+    /// not. Every transaction that may write is opened immediate for this.
+    #[test]
+    fn a_write_waits_for_a_read_held_elsewhere_instead_of_failing_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1);").unwrap();
+        }
+        let reader_path = path.clone();
+        let (held, is_held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut reader = Connection::open(&reader_path).unwrap();
+                let read = reader.transaction().unwrap();
+                assert_eq!(read.query_row("SELECT n FROM t", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                read.commit().unwrap();
+            });
+            is_held.recv().unwrap();
+            let mut writer = Connection::open(&path).unwrap();
+            writer.busy_timeout(Duration::from_secs(5)).unwrap();
+            let started = std::time::Instant::now();
+            let write = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            write.execute("INSERT INTO t VALUES (2)", []).unwrap();
+            write.commit().unwrap();
+            assert!(started.elapsed() >= Duration::from_millis(150), "the write waited for the read");
+        });
+        let writer = Connection::open(&path).unwrap();
+        assert_eq!(writer.query_row("SELECT COUNT(*) FROM t", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
     }
 
     #[test]
