@@ -151,6 +151,34 @@ fn pending_file(home: &Path, id: &str) -> PathBuf {
     home.join("pending").join(format!("{id}.json"))
 }
 
+/// The folder gogdl names under `base`, where `name` is one normal path component and no more: a folder it makes
+/// there, never something else reached through `..`, an absolute path, a drive or a separator. None for anything else.
+fn safe_folder(base: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', '\0', ':']) {
+        return None;
+    }
+    let mut components = Path::new(name).components();
+    let Some(std::path::Component::Normal(part)) = components.next() else { return None };
+    if components.next().is_some() {
+        return None;
+    }
+    let dir = base.join(part);
+    dir.parent().is_some_and(|parent| source_kit::same_folder(parent, base)).then_some(dir)
+}
+
+/// Records where this install went, the folder gogdl makes there and whether it was there before this install
+/// started, so a Resume after the Dashboard has started again goes there too and a Cancel deletes only a folder this
+/// install made. The folder comes from gogdl's own `info` (`folder_name`); without one the record says only `base`, and
+/// a Cancel before `goggame-<id>.info` exists deletes nothing.
+fn remember(home: &Path, id: &str, base: &Path, folder: Option<&str>) -> std::io::Result<()> {
+    let existed = folder.and_then(|name| safe_folder(base, name)).is_some_and(|dir| dir.is_dir());
+    let record = match folder {
+        Some(folder) => json!({ "base": base.display().to_string(), "folder": folder, "existed": existed }),
+        None => json!({ "base": base.display().to_string() }),
+    };
+    write_json(&pending_file(home, id), &record)
+}
+
 /// GOG's route through gogdl: where it is and what it has under way.
 #[derive(Debug, Clone)]
 pub struct Gogdl {
@@ -226,10 +254,11 @@ impl Gogdl {
         if let Err(e) = fs::create_dir_all(&base) {
             return Err(Refusal::Failed(format!("{} could not be made: {e}", base.display())));
         }
-        // Where this install went, for Cancel. Its folder is found by its own `goggame-<id>.info`, never by
-        // comparing `base` with what was there before: `base` is shared with other games and Epic.
-        let pending = json!({ "base": base.display().to_string() });
-        if let Err(e) = write_json(&self.pending_file(id), &pending) {
+        // Where this install went and the folder gogdl makes there, for Cancel. `base` is shared with other games
+        // and Epic, so the folder is never found by comparing it with what was there before: the name is the one
+        // gogdl's own `info` says (`folder_name`), and whether that folder was there when this install started.
+        let name = self.folder_name(id);
+        if let Err(e) = remember(self.home(), id, &base, name.as_deref()) {
             return Err(Refusal::Failed(format!("{} could not be written: {e}", self.pending_file(id).display())));
         }
         eprintln!("{LOG}: {id}: installing into {}", base.display());
@@ -372,6 +401,13 @@ impl Gogdl {
         lines.iter().rev().find_map(|line| serde_json::from_str::<Value>(line).ok().filter(Value::is_object))
     }
 
+    /// The folder gogdl makes under its `--path`: the build's `folder_name`, as `info` says it (`dl/managers/v2.py`
+    /// 290). None where `info` cannot be asked, so a Cancel before `goggame-<id>.info` would delete nothing.
+    fn folder_name(&self, id: &str) -> Option<String> {
+        let name = self.info(id)?.get("folder_name")?.as_str()?.to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Pause stops gogdl, which keeps `.gogdl-resume` in the game's folder; Resume runs the same download again;
     /// Cancel stops it and deletes what it made.
     pub fn steer(&self, id: &str, steer: Steer) -> Result<(), Refusal> {
@@ -432,9 +468,11 @@ impl Gogdl {
     }
 }
 
-/// What a cancelled download deletes: the one folder it made, found by the `goggame-<id>.info` only it holds. The
-/// pending record says where it went; without one that can be read, nothing is deleted, as what the download made is
-/// not known. Another game's folder, Epic's, or anything else in the shared folder is never looked at.
+/// What a cancelled download deletes: the one folder it made. The pending record says where it went. Where gogdl has
+/// written `goggame-<id>.info`, the folder holding it is that one (as before). Before it is written, the record's own
+/// folder is used only where it was not there when the download started and is one normal component directly under
+/// `base`. Without a readable record, or one that says neither, nothing is deleted: what the download made is not
+/// known. Another game's folder, Epic's, or anything else in the shared folder is never looked at.
 fn cancel_folder(home: &Path, id: &str) {
     let Some(record) = read_json(&pending_file(home, id)) else {
         eprintln!("{LOG}: {id}: no readable pending record: nothing deleted");
@@ -444,12 +482,35 @@ fn cancel_folder(home: &Path, id: &str) {
         eprintln!("{LOG}: {id}: the pending record has no folder: nothing deleted");
         return;
     };
-    let Some(dir) = game_folder(&base, id) else {
-        eprintln!("{LOG}: {id}: no folder under {} holds goggame-{id}.info: nothing deleted", base.display());
+    // The build's own `goggame-<id>.info` names the folder once gogdl has written it.
+    if let Some(dir) = game_folder(&base, id) {
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
+        }
+        return;
+    }
+    // Before then, only a folder the record says this download made, one normal component directly under `base`.
+    let Some(name) = record.get("folder").and_then(Value::as_str) else {
+        eprintln!(
+            "{LOG}: {id}: no folder under {} holds goggame-{id}.info and the record names none: nothing deleted",
+            base.display()
+        );
         return;
     };
-    if let Err(e) = fs::remove_dir_all(&dir) {
-        eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
+    let Some(dir) = safe_folder(&base, name) else {
+        eprintln!("{LOG}: {id}: {name:?} is not one folder under {}: nothing deleted", base.display());
+        return;
+    };
+    if record.get("existed").and_then(Value::as_bool) != Some(false) {
+        eprintln!("{LOG}: {id}: {} was there before the download: nothing deleted", dir.display());
+        return;
+    }
+    if dir.is_dir() {
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
+        }
+    } else {
+        eprintln!("{LOG}: {id}: the recorded folder {} is not there: nothing deleted", dir.display());
     }
 }
 
@@ -537,6 +598,60 @@ mod tests {
         cancel_folder(home, "42");
         assert!(!mine.exists(), "the download's own folder goes");
         assert!(other.exists(), "another game's folder, there after the record, survives");
+    }
+
+    #[test]
+    fn cancel_before_the_info_file_deletes_the_folder_the_download_recorded() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let base = home.join("games");
+        let mine = base.join("Mine");
+        let other = base.join("Other");
+        fs::create_dir_all(&base).unwrap();
+        // The download began: its folder was not there, so the record says this install makes it.
+        remember(home, "42", &base, Some("Mine")).unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        // Another game's folder appears meanwhile, after the record was written.
+        fs::create_dir_all(&other).unwrap();
+
+        cancel_folder(home, "42");
+        assert!(!mine.exists(), "the download's recorded folder goes before its info file exists");
+        assert!(other.exists(), "another game's folder, there after the record, survives");
+    }
+
+    #[test]
+    fn a_folder_that_was_there_before_the_download_survives_cancel() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let base = home.join("games");
+        let mine = base.join("Mine");
+        fs::create_dir_all(&mine).unwrap();
+        // The folder was there when the download started: it is not this install's to delete.
+        remember(home, "42", &base, Some("Mine")).unwrap();
+
+        cancel_folder(home, "42");
+        assert!(mine.exists(), "a folder that was there before the download started survives");
+    }
+
+    #[test]
+    fn a_folder_name_that_is_not_one_normal_component_is_rejected() {
+        let base = Path::new("C:\\Games");
+        assert_eq!(safe_folder(base, "Pewter Isles"), Some(base.join("Pewter Isles")));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            r"..\escape",
+            "sub/dir",
+            r"sub\dir",
+            r"C:\evil",
+            "C:evil",
+            r"\\server\share",
+            "/root",
+        ] {
+            assert_eq!(safe_folder(base, bad), None, "{bad:?}");
+        }
     }
 
     #[test]
