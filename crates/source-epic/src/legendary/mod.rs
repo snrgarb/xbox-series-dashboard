@@ -353,23 +353,21 @@ impl Legendary {
             }
             Steer::Cancel => {
                 let (home, app) = (self.home().to_path_buf(), app_name.to_string());
-                let base = self.paused_base(app_name);
-                let cleanup = move || match base {
-                    Some(base) => cancelled(&home, &app, Some(&base)),
-                    None => {
-                        eprintln!("{LOG}: {app}: no record of the folder its install went to: nothing deleted");
-                        cancelled(&home, &app, None);
-                    }
-                };
+                let cleanup = move || cancelled(&home, &app);
                 self.downloads.cancel(app_name, Box::new(cleanup)).map_err(Refusal::Failed)
             }
         }
     }
 
-    /// The folder a game's install went to: the one it was started into, kept beside its resume file.
+    /// The folder a game's install went to: the one it was started into, kept in its pending record beside its resume
+    /// file. A record from before it said whether the folder existed still says the folder: a Resume goes there too.
     fn paused_base(&self, app_name: &str) -> Option<PathBuf> {
+        if let Some(pending) = pending(self.home(), app_name) {
+            return Some(pending.base);
+        }
         let text = fs::read_to_string(base_file(self.home(), app_name)).ok()?;
-        Some(PathBuf::from(text.trim())).filter(|path| !path.as_os_str().is_empty())
+        let path = PathBuf::from(text.trim());
+        (!path.as_os_str().is_empty()).then_some(path)
     }
 
     /// `-y uninstall <AppName>`, on a thread of its own, for a game legendary installed: legendary deletes its folder
@@ -403,17 +401,38 @@ impl Legendary {
         matches!(ran, Ok((Some(0), _)))
     }
 
-    /// Records where the game is being installed, so a Resume after the Dashboard has started again goes there too.
+    /// Records where the game is being installed and whether its folder was already there, so a Resume after the
+    /// Dashboard has started again goes there too and a Cancel deletes only a folder this install made.
     pub fn remember_base(&self, app_name: &str, folder: Option<&Folder>) {
+        let base = self.base(folder);
+        let existed = safe_folder(&base, &folder_name(self.home(), app_name)).is_some_and(|dir| dir.is_dir());
         let file = base_file(self.home(), app_name);
         let _ = fs::create_dir_all(file.parent().unwrap_or(Path::new(".")));
-        let _ = fs::write(file, self.base(folder).display().to_string());
+        let record = serde_json::json!({ "base": base.display().to_string(), "existed": existed });
+        let _ = fs::write(file, record.to_string());
     }
 }
 
-/// Where the Dashboard keeps the folder a game is being installed into: beside legendary's resume file.
+/// Where the Dashboard keeps a game's pending install: beside legendary's resume file. It says the folder the install
+/// went into and whether the game's folder under it was there before the install started.
 fn base_file(home: &Path, app_name: &str) -> PathBuf {
     home.join("tmp").join(format!("{app_name}.dashboard-base"))
+}
+
+/// A pending install, as [`base_file`] holds it: where it went and whether its folder was there before it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pending {
+    base: PathBuf,
+    existed: bool,
+}
+
+/// The pending install's record, where both parts can be read: none where it is missing, corrupt, or from before it
+/// held both.
+fn pending(home: &Path, app_name: &str) -> Option<Pending> {
+    let value = read_json(&base_file(home, app_name))?;
+    let base = value.get("base")?.as_str()?;
+    let existed = value.get("existed")?.as_bool()?;
+    (!base.is_empty()).then(|| Pending { base: PathBuf::from(base), existed })
 }
 
 /// The folder legendary names under `base`, where `name` is one normal path component and no more: a folder it made
@@ -432,24 +451,30 @@ fn safe_folder(base: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// What an install cancelled leaves deleted: its folder (made by legendary under `base`, named as
-/// [`folder_name`] says), and nothing where that name is not one folder under `base`; its resume file (`core.py`
-/// 1614) and where it was going are deleted all the same. legendary keeps no record of an install that never
+/// [`folder_name`] says), only where the pending record says the folder was not there before this install started, and
+/// nothing where that name is not one folder under `base` or the record is missing or unreadable; its resume file
+/// (`core.py` 1614) and its record are deleted all the same. legendary keeps no record of an install that never
 /// finished, so there is none to remove.
-fn cancelled(home: &Path, app_name: &str, base: Option<&Path>) {
-    if let Some(base) = base {
-        let name = folder_name(home, app_name);
-        match safe_folder(base, &name) {
-            Some(dir) if dir.is_dir() && !installed(home).iter().any(|game| game.app_name == app_name) => {
-                if let Err(e) = fs::remove_dir_all(&dir) {
-                    eprintln!("{LOG}: {app_name}: {} could not be deleted: {e}", dir.display());
+fn cancelled(home: &Path, app_name: &str) {
+    match pending(home, app_name) {
+        Some(Pending { base, existed }) => {
+            let name = folder_name(home, app_name);
+            match safe_folder(&base, &name) {
+                Some(dir)
+                    if !existed && dir.is_dir() && !installed(home).iter().any(|game| game.app_name == app_name) =>
+                {
+                    if let Err(e) = fs::remove_dir_all(&dir) {
+                        eprintln!("{LOG}: {app_name}: {} could not be deleted: {e}", dir.display());
+                    }
                 }
+                Some(_) => {}
+                None => eprintln!(
+                    "{LOG}: {app_name}: {name:?} is not one folder legendary made under {}: nothing deleted",
+                    base.display()
+                ),
             }
-            Some(_) => {}
-            None => eprintln!(
-                "{LOG}: {app_name}: {name:?} is not one folder legendary made under {}: nothing deleted",
-                base.display()
-            ),
         }
+        None => eprintln!("{LOG}: {app_name}: no readable record of its install folder: nothing deleted"),
     }
     let _ = fs::remove_file(home.join("tmp").join(format!("{app_name}.resume")));
     let _ = fs::remove_file(base_file(home, app_name));
@@ -598,24 +623,39 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_install_deletes_only_its_own_folder_under_the_base() {
+    fn a_cancelled_install_deletes_only_the_folder_it_created() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         standin::write_library(home).unwrap();
         let base = home.join("games");
         let dir = base.join("Zinnia Gate");
         let other = base.join("Someone Else's");
-        fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(&other).unwrap();
+        let legendary =
+            Legendary::new(HelperRoute::fixed(PathBuf::new(), home.to_path_buf(), Vec::new(), base.clone()), None);
 
-        cancelled(home, standin::APP_NAME, Some(&base));
+        // A reinstall into a folder that was there before this install started: it is not this install's to delete.
+        fs::create_dir_all(&dir).unwrap();
+        legendary.remember_base(standin::APP_NAME, None);
+        cancelled(home, standin::APP_NAME);
+        assert!(dir.exists(), "a folder that was there before the install started survives");
+
+        // A folder this install made, recorded as absent when it started: it goes.
+        fs::remove_dir_all(&dir).unwrap();
+        legendary.remember_base(standin::APP_NAME, None);
+        fs::create_dir_all(&dir).unwrap();
+        cancelled(home, standin::APP_NAME);
         assert!(!dir.exists(), "the install's own folder goes");
         assert!(other.exists(), "another folder in the shared base survives");
 
-        // No record of the folder the install went to: nothing is deleted.
+        // No record, or one that cannot be read: nothing is deleted.
         fs::create_dir_all(&dir).unwrap();
-        cancelled(home, standin::APP_NAME, None);
-        assert!(dir.exists());
+        cancelled(home, standin::APP_NAME);
+        assert!(dir.exists(), "with no record nothing is deleted");
+        fs::create_dir_all(home.join("tmp")).unwrap();
+        fs::write(base_file(home, standin::APP_NAME), "{ not json").unwrap();
+        cancelled(home, standin::APP_NAME);
+        assert!(dir.exists(), "with a record that cannot be read nothing is deleted");
     }
 
     #[test]
