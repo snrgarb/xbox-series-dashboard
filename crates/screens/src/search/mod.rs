@@ -90,7 +90,8 @@ impl Search {
         if self.seen.as_ref() == Some(&text) {
             return;
         }
-        // `None` from `library_changed` is the library, not the text, having changed: focus follows the same game.
+        // `None` is the first follow, before focus can be a tile, or `library_changed`, where focus follows the
+        // same game: neither is typing, so both leave `typed` false.
         let typed = self.seen.as_ref().is_some_and(|was| *was != text);
         let rows = find::rows(library, &text);
         self.seen = Some(text);
