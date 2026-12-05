@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use model::by_hand::{self, MANUAL};
 use model::{Added, App, AppKind, Ask, ByHand, Found, Game, Source, Start};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use crate::{sort_name, text, Database};
 
@@ -82,7 +82,7 @@ impl Database {
                 if let Some(known) = known {
                     bail!("{} is in the library already, as {known}", path.display());
                 }
-                let tx = self.conn.transaction()?;
+                let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
                     "INSERT INTO games (source, source_id, name, sort_name, installed, install_dir, added)
                      VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",

@@ -48,7 +48,7 @@
 //! every [`WATCH_EVERY`] seconds otherwise, and wakes whoever started it when the Queue or the library has changed.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -885,59 +885,79 @@ fn follow(
     let mut follower = Follower::new(sources);
     let clock = std::time::Instant::now();
     let mut first = true;
-    loop {
-        let Polled { changes, library_changed, moved } =
-            follower.poll_at(&mut db, crate::now(), clock.elapsed().as_secs_f64())?;
-        // The first look says what it found whenever the Queue holds anything, so that the screens have what each
-        // store can be asked of its games (`Queued::can`), which no Queue read from the database carries.
-        let holds = first && !db.queue()?.entries.is_empty();
-        if !changes.is_empty() || library_changed || moved || holds {
-            let name = |game: i64| db.game(game).ok().flatten().map_or_else(|| format!("game {game}"), |g| g.name);
-            for change in &changes {
-                eprintln!("{}", describe(change, &name));
-            }
-            let library = if library_changed { Some(db.snapshot()?) } else { None };
-            let tell = tells(&changes, first, &follower);
-            if send.send(Update { queue: follower.queue(&db)?, library, tell }).is_err() {
-                return Ok(());
-            }
-            wake();
-        }
-        first = false;
-        // With nothing to follow, it still looks every few seconds: an install started in the store's own client
-        // joins the Queue, and a game installed or uninstalled there reads so (`Follower::watch_installed`).
-        let wait = if follower.busy(&db)? { POLL } else { Duration::from_secs(WATCH_EVERY) };
-        let next = asked.recv_timeout(wait);
-        match next {
-            Ok(Ask::Install(game)) => {
-                if follower.asked_install(&mut db, game, crate::now())? {
+    let what = format!("queue: {}", path.display());
+    crate::threads::follow(&what, asked, |asked, ask| {
+        look(&mut db, &mut follower, &clock, &mut first, send, wake, asked, ask)
+    })
+}
+
+/// One look at the Queue, and what its thread was asked of since the last: what changed is said in the log, sent,
+/// and followed by `wake`. Gives how long to wait before the next look, or `None` when what it sends to has gone.
+#[allow(clippy::too_many_arguments)]
+fn look(
+    db: &mut Database,
+    follower: &mut Follower,
+    clock: &std::time::Instant,
+    first: &mut bool,
+    send: &Sender<Update>,
+    wake: &dyn Fn(),
+    asked: &Receiver<Ask>,
+    ask: Option<Ask>,
+) -> Result<Option<Duration>> {
+    // The ask that woke it, and any that came while it was busy with the last: one look follows them all.
+    let asks = ask.into_iter().chain(std::iter::from_fn(|| asked.try_recv().ok()));
+    for ask in asks {
+        match ask {
+            Ask::Install(game) => {
+                if follower.asked_install(db, game, crate::now())? {
                     let name = db.game(game)?.map_or_else(|| format!("game {game}"), |g| g.name);
                     eprintln!("{}", describe(&Change::Joined { game, asked: true }, &|_| name.clone()));
-                    let update = Update { queue: follower.queue(&db)?, library: None, tell: vec![Tell::Queued(game)] };
+                    let update = Update { queue: follower.queue(db)?, library: None, tell: vec![Tell::Queued(game)] };
                     if send.send(update).is_err() {
-                        return Ok(());
+                        return Ok(None);
                     }
                     wake();
                 }
             }
-            Ok(Ask::Uninstall(game)) => follower.asked_uninstall(game, crate::now()),
-            Ok(Ask::Cancel(game)) => follower.asked_cancel(game),
-            Ok(Ask::Stopped { game, stop }) => {
-                let (changes, stopped) = follower.stopped_by_store(&mut db, game, stop)?;
+            Ask::Uninstall(game) => follower.asked_uninstall(game, crate::now()),
+            Ask::Cancel(game) => follower.asked_cancel(game),
+            Ask::Stopped { game, stop } => {
+                let (changes, stopped) = follower.stopped_by_store(db, game, stop)?;
                 let name = db.game(game)?.map_or_else(|| format!("game {game}"), |g| g.name);
                 for change in &changes {
                     eprintln!("{}", describe(change, &|_| name.clone()));
                 }
-                let update = Update { queue: follower.queue(&db)?, library: None, tell: vec![Tell::Stopped(stopped)] };
+                let update = Update { queue: follower.queue(db)?, library: None, tell: vec![Tell::Stopped(stopped)] };
                 if send.send(update).is_err() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 wake();
             }
-            Ok(Ask::Look) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Ask::Look => {}
         }
     }
+    let Polled { changes, library_changed, moved } =
+        follower.poll_at(db, crate::now(), clock.elapsed().as_secs_f64())?;
+    // The first look says what it found whenever the Queue holds anything, so that the screens have what each
+    // store can be asked of its games (`Queued::can`), which no Queue read from the database carries.
+    let holds = *first && !db.queue()?.entries.is_empty();
+    if !changes.is_empty() || library_changed || moved || holds {
+        let name = |game: i64| db.game(game).ok().flatten().map_or_else(|| format!("game {game}"), |g| g.name);
+        for change in &changes {
+            eprintln!("{}", describe(change, &name));
+        }
+        let library = if library_changed { Some(db.snapshot()?) } else { None };
+        let tell = tells(&changes, *first, follower);
+        if send.send(Update { queue: follower.queue(db)?, library, tell }).is_err() {
+            return Ok(None);
+        }
+        wake();
+    }
+    *first = false;
+    // With nothing to follow, it still looks every few seconds: an install started in the store's own client
+    // joins the Queue, and a game installed or uninstalled there reads so (`Follower::watch_installed`).
+    let wait = if follower.busy(db)? { POLL } else { Duration::from_secs(WATCH_EVERY) };
+    Ok(Some(wait))
 }
 
 #[cfg(test)]

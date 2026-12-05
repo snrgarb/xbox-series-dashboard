@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use anyhow::{bail, Context, Result};
 use model::{Collection, Filter, FilterChange, FilterKind, Played, Rule, Sort};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{now, Database};
 
@@ -399,7 +399,7 @@ impl Database {
     /// Moves a filter `by` places among all the filters, shown or not: -1 is one up, +1 one down. It stops at the
     /// ends. The filters it passes each move one place the other way; no other filter's place changes.
     pub fn move_filter(&mut self, filter: i64, by: i32) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Among the filters listed: a launcher's switched off is not, and is passed over without moving.
         let listed_places = |tx: &Connection| -> Result<Vec<Place>> {
             let mut rows = tx.prepare(&format!("SELECT id FROM filters WHERE {}", listed()))?;
@@ -434,7 +434,7 @@ impl Database {
     /// id.
     pub fn add_filter(&mut self, name: &str) -> Result<i64> {
         let name = filter_name(name)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let last: Option<i64> = tx.query_row("SELECT MAX(position) FROM filters", [], |row| row.get(0))?;
         tx.execute(
             "INSERT INTO filters (kind, name, position) VALUES ('custom', ?1, ?2)",
