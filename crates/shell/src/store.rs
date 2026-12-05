@@ -232,8 +232,73 @@ impl Addresses for SystemAddresses {
         Err("only Windows opens anything".into())
     }
 
+    /// Starts an App and names the process the Dashboard started: the Store app's activation pid, or the program's
+    /// from ShellExecuteEx. An empty list where Windows gives none: then App Quit ends nothing.
+    #[cfg(windows)]
+    fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
+        crate::front::let_go(&format!("{start} opens"));
+        if crate::steam::is_steam(start).is_some() {
+            return crate::steam::ask(start).map(|_| Vec::new());
+        }
+        if let Start::Address(address) = start {
+            if let Some(aumid) = apps_folder(address) {
+                match activate(aumid) {
+                    Ok(pid) => {
+                        eprintln!("store: activated {aumid}, pid {pid}");
+                        return Ok(vec![pid]);
+                    }
+                    Err(why) => eprintln!("store: couldn't activate {aumid} ({why}); opening {address}"),
+                }
+            }
+        }
+        shell_start(start)
+    }
+
+    #[cfg(not(windows))]
+    fn start(&mut self, _start: &Start) -> Result<Vec<u32>, String> {
+        Err("only Windows opens anything".into())
+    }
+
     fn detached(&self) -> Option<Box<dyn Opener + Send>> {
         Some(Box::new(Home { addresses: SystemAddresses, home: front_window() }))
+    }
+}
+
+/// Opens `start` as [`crate::shell_open`] does, but keeps the handle ShellExecuteEx gives the started process, so
+/// the Dashboard knows which pid it started (nothing for an address another program takes over, as ShellExecuteW
+/// does too).
+#[cfg(windows)]
+fn shell_start(start: &Start) -> Result<Vec<u32>, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
+    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open"), wide(&start.target()));
+    let parameters = start.parameters().map(|parameters| wide(&parameters));
+    let folder = start.folder().map(|folder| wide(&folder.to_string_lossy()));
+    let or_null = |text: &Option<Vec<u16>>| text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: or_null(&parameters),
+            lpDirectory: or_null(&folder),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(GetLastError().to_string());
+        }
+        if info.hProcess.is_null() {
+            return Ok(Vec::new());
+        }
+        let pid = GetProcessId(info.hProcess);
+        CloseHandle(info.hProcess);
+        Ok((pid != 0).then_some(pid).into_iter().collect())
     }
 }
 
@@ -247,6 +312,10 @@ struct Home<A> {
 impl<A: Addresses> Opener for Home<A> {
     fn open(&mut self, start: &Start) -> Result<(), String> {
         self.addresses.open(start)
+    }
+
+    fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
+        self.addresses.start(start)
     }
 
     fn front(&mut self) {
@@ -321,6 +390,10 @@ impl Asking {
 impl Opener for Asking {
     fn open(&mut self, start: &Start) -> Result<(), String> {
         self.addresses.open(start)
+    }
+
+    fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
+        self.addresses.start(start)
     }
 
     fn detached(&self) -> Option<Box<dyn Opener + Send>> {
@@ -436,6 +509,10 @@ impl ProgramAddresses {
 impl Addresses for ProgramAddresses {
     fn open(&mut self, start: &Start) -> Result<(), String> {
         SystemAddresses.open(&self.through(start))
+    }
+
+    fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
+        SystemAddresses.start(&self.through(start))
     }
 
     fn detached(&self) -> Option<Box<dyn Opener + Send>> {

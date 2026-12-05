@@ -4,10 +4,98 @@
 //! on the TV PC an App could come up behind Home's window (2026-11-23, the Xbox app and Settings). The App's window
 //! is found by what it is: a Store app's by its package family (its frame is ApplicationFrameHost's, the app's own
 //! window a child of it), a program's by the program's path.
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// How long an App asked to close has before what is left of it is ended.
 pub const QUIT_GRACE: Duration = Duration::from_secs(3);
+
+/// The process ids the Dashboard itself started for each App, and a generation a new launch bumps: a Quit waiting to
+/// end an App that has closed its window is cancelled if the App is started again first.
+#[derive(Debug, Default)]
+pub struct Launches {
+    apps: HashMap<i64, Launch>,
+}
+
+#[derive(Debug, Default)]
+struct Launch {
+    pids: Vec<u32>,
+    generation: u64,
+}
+
+impl Launches {
+    /// Records the pids the Dashboard started for `app`, as a new launch, and returns its generation.
+    pub fn started(&mut self, app: i64, pids: Vec<u32>) -> u64 {
+        let launch = self.apps.entry(app).or_default();
+        launch.generation += 1;
+        launch.pids = pids;
+        launch.generation
+    }
+
+    /// The generation of the App's latest launch, if the Dashboard started it.
+    pub fn generation(&self, app: i64) -> Option<u64> {
+        self.apps.get(&app).map(|launch| launch.generation)
+    }
+
+    /// The pids to end if `generation` is still the App's latest launch, as it was when Quit was asked: None when the
+    /// App has been started again since, which cancels that pending end.
+    pub fn pids_if(&self, app: i64, generation: u64) -> Option<&[u32]> {
+        self.apps.get(&app).filter(|launch| launch.generation == generation).map(|launch| launch.pids.as_slice())
+    }
+}
+
+fn launches() -> &'static Mutex<Launches> {
+    static LAUNCHES: OnceLock<Mutex<Launches>> = OnceLock::new();
+    LAUNCHES.get_or_init(|| Mutex::new(Launches::default()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records the process ids the Dashboard itself started when it started `app`.
+pub fn started(app: &model::App, pids: Vec<u32>) -> u64 {
+    lock(launches()).started(app.id, pids)
+}
+
+/// The process ids of the App on this machine now, whatever started them: empty anywhere but Windows.
+pub fn pids_of(app: &model::App) -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        win::matching_pids(&Whose::of(app))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Vec::new()
+    }
+}
+
+/// What a Quit that waited its grace does. Leaving is the answer wherever what to end is not certain.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending<'a> {
+    /// The App is left as it is, and this is why.
+    Leave(&'static str),
+    /// These are the process ids the Dashboard started, and the App showed no window: end them.
+    End(&'a [u32]),
+}
+
+/// The decision after the grace: end only the process ids the Dashboard itself started, and never while a window is
+/// still up (a "save changes?" prompt, or an App that would not close, is left running). A launch started again in
+/// the meantime has cancelled this pending end.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ending<'a>(has_window: bool, launched: Option<&'a [u32]>) -> Ending<'a> {
+    if has_window {
+        return Ending::Leave("still has a window after the close request: left running");
+    }
+    match launched {
+        None => Ending::Leave("it was started again: the pending end is cancelled"),
+        Some([]) => Ending::Leave("the Dashboard started no process of it: left running"),
+        Some(pids) => Ending::End(pids),
+    }
+}
 
 /// How long after its start an App's window is looked for.
 pub const FOLLOW_FOR: Duration = Duration::from_secs(20);
@@ -155,20 +243,32 @@ pub fn quit(app: &model::App) -> usize {
             };
         }
         eprintln!("apps: {} asked to close: {} windows", app.name, windows.len());
-        // Whatever of it is left after `QUIT_GRACE` is ended: an App that only hides its window when closed
-        // (the Xbox app keeps running in the tray) is quit for real, as the user asked (2026-11-24).
-        let (whose, name) = (Whose::of(app), app.name.clone());
+        // Only what the Dashboard itself started is ended, and only if the App shows no window after the grace: an
+        // App that only hides its window when closed (the Xbox app keeps running in the tray) is quit for real, as
+        // the user asked (2026-11-24); an instance the user started outside the Dashboard is not the Dashboard's.
+        let Some(generation) = lock(launches()).generation(app.id) else {
+            eprintln!("apps: {} was not started by the Dashboard: it is left alone", app.name);
+            return windows.len();
+        };
+        let (whose, name, app) = (Whose::of(app), app.name.clone(), app.clone());
         let _ = std::thread::Builder::new().name("app quit".into()).spawn(move || {
             std::thread::sleep(QUIT_GRACE);
-            let ended = win::end_processes(&whose);
-            if ended.is_empty() {
-                eprintln!("apps: {name} has closed");
-            } else {
-                eprintln!(
-                    "apps: {name} still running {} s after it was asked to close: ended {}",
-                    QUIT_GRACE.as_secs(),
-                    ended.join(", ")
-                );
+            let launched = lock(launches()).pids_if(app.id, generation).map(<[u32]>::to_vec);
+            let has_window = !window(&app).is_null();
+            match ending(has_window, launched.as_deref()) {
+                Ending::Leave(why) => eprintln!("apps: {} {why}", app.name),
+                Ending::End(pids) => {
+                    let ended = win::end_pids(&whose, pids);
+                    if ended.is_empty() {
+                        eprintln!("apps: {name} has closed");
+                    } else {
+                        eprintln!(
+                            "apps: {name} stayed running {} s after it was asked to close: ended {}",
+                            QUIT_GRACE.as_secs(),
+                            ended.join(", ")
+                        );
+                    }
+                }
             }
         });
         windows.len()
@@ -240,18 +340,17 @@ mod win {
         what
     }
 
-    /// Ends every process that is the App's: of its package family, or of its program. Their names and pids.
-    pub fn end_processes(whose: &Whose) -> Vec<String> {
+    /// Every process that is the App's now, of its package family or of its program: pids anything started.
+    pub fn matching_pids(whose: &Whose) -> Vec<u32> {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
         };
-        use windows_sys::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
-        let mut ended = Vec::new();
+        let mut pids = Vec::new();
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot == INVALID_HANDLE_VALUE {
-                return ended;
+                return pids;
             }
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -260,14 +359,11 @@ mod win {
             while more {
                 let pid = entry.th32ProcessID;
                 if pid != own && pid != 0 {
-                    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+                    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                     if !process.is_null() {
                         let (family, image) = what_process(process);
-                        // Never Windows' own shell, whatever an App was made of.
-                        let shell = image.ends_with(r"\windows\explorer.exe");
-                        if whose.is(&family, &image) && !shell && TerminateProcess(process, 1) != 0 {
-                            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                            ended.push(format!("{} (pid {pid})", String::from_utf16_lossy(&entry.szExeFile[..len])));
+                        if whose.is(&family, &image) {
+                            pids.push(pid);
                         }
                         CloseHandle(process);
                     }
@@ -275,6 +371,31 @@ mod win {
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
+        }
+        pids
+    }
+
+    /// Ends these pids, and only if each is still the App's (a pid given up and taken by another program is left
+    /// alone). Their names and pids, for the log.
+    pub fn end_pids(whose: &Whose, pids: &[u32]) -> Vec<String> {
+        use windows_sys::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+        let mut ended = Vec::new();
+        for &pid in pids {
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+                if process.is_null() {
+                    continue;
+                }
+                let (family, image) = what_process(process);
+                if whose.is(&family, &image) && TerminateProcess(process, 1) != 0 {
+                    let name = image.rsplit(['\\', '/']).next().filter(|name| !name.is_empty()).unwrap_or("process");
+                    ended.push(format!("{name} (pid {pid})"));
+                }
+                CloseHandle(process);
+            }
         }
         ended
     }
@@ -393,5 +514,29 @@ mod tests {
         assert_eq!(whose, Whose::Program(r"c:\tools\thing.exe".into()));
         assert!(whose.is("", r"c:\tools\thing.exe"));
         assert!(!whose.is("", r"c:\tools\other.exe"));
+    }
+
+    #[test]
+    fn a_new_launch_cancels_a_pending_end() {
+        let mut launches = Launches::default();
+        let first = launches.started(1, vec![10]);
+        assert_eq!(launches.pids_if(1, first), Some([10u32].as_slice()));
+        let second = launches.started(1, vec![20]);
+        assert_eq!(launches.pids_if(1, first), None, "starting it again cancels the pending end");
+        assert_eq!(launches.pids_if(1, second), Some([20u32].as_slice()));
+        assert_eq!(launches.generation(2), None, "an App the Dashboard never started");
+    }
+
+    #[test]
+    fn a_quit_ends_only_what_the_dashboard_started_and_never_over_a_window() {
+        let pids = [10u32, 11];
+        assert_eq!(ending(false, Some(&pids)), Ending::End(&pids));
+        assert_eq!(
+            ending(true, Some(&pids)),
+            Ending::Leave("still has a window after the close request: left running"),
+            "a save-changes prompt or an App that will not close is left running"
+        );
+        assert_eq!(ending(false, None), Ending::Leave("it was started again: the pending end is cancelled"));
+        assert_eq!(ending(false, Some(&[])), Ending::Leave("the Dashboard started no process of it: left running"));
     }
 }

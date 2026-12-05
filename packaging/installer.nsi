@@ -170,15 +170,22 @@ Section "un.${NAME}" SecUnProgram
   Delete "${SHORTCUT}"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
+  Delete "$INSTDIR\dashboard.exe.new"
   Delete "$INSTDIR\dashboard.*.old"
+  Delete "$INSTDIR\dashboard.*.bad"
   Delete "$INSTDIR\WebView2Loader.dll.old"
   Delete "$INSTDIR\WebView2Loader.dll"
   ClearErrors
   Delete "$INSTDIR\dashboard.exe"
   ${If} ${Errors}
-    ; In use: the --shell process of this session runs from it until sign-out.
+    ; In use: the --shell process of this session runs from it until sign-out. The RunOnce entry deletes only the
+    ; files and updater leftovers the installer put here, then a non-recursive rmdir: whatever else is in a custom
+    ; folder is left alone.
     DetailPrint "dashboard.exe is in use: it is removed at your next sign-in"
-    WriteRegStr HKCU "${RUNONCE_KEY}" "XboxSeriesDashboardCleanup" 'cmd.exe /c rmdir /s /q "$INSTDIR"'
+    WriteRegStr HKCU "${RUNONCE_KEY}" "XboxSeriesDashboardCleanup" \
+      'cmd.exe /c del /f /q "$INSTDIR\dashboard.exe" "$INSTDIR\dashboard.exe.new" "$INSTDIR\dashboard.*.old" \
+      "$INSTDIR\dashboard.*.bad" "$INSTDIR\WebView2Loader.dll" "$INSTDIR\WebView2Loader.dll.old" \
+      "$INSTDIR\README.txt" "$INSTDIR\THIRD-PARTY-LICENSES.txt" "$INSTDIR\uninstall.exe" & rmdir "$INSTDIR"'
   ${EndIf}
   Delete "$INSTDIR\uninstall.exe"
   ; Only an empty folder: whatever else someone put in it stays.

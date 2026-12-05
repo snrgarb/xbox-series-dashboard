@@ -50,17 +50,30 @@ pub fn steer(
 
 /// Starts the App with this id, as it is: no Launch screen and no Play session, whatever is running
 /// (docs/spec/apps.md). The log says `apps: started Notepad: C:\Windows\System32\notepad.exe`. The App, if it was
-/// started, for the shell to follow until its window is in front.
-pub fn start_app(library: &Library, app: i64, addresses: &mut dyn Addresses) -> Option<model::App> {
+/// started, and the process ids the Dashboard itself started: an instance already running (one the user started, or
+/// a suspended Store app the activation resumed) is not the Dashboard's to end later.
+pub fn start_app(library: &Library, app: i64, addresses: &mut dyn Addresses) -> Option<(model::App, Vec<u32>)> {
+    start_app_with(library, app, addresses, shell::app::pids_of)
+}
+
+/// [`start_app`] with its process listing named, so a test can fake what is already running.
+fn start_app_with(
+    library: &Library,
+    app: i64,
+    addresses: &mut dyn Addresses,
+    pids_of: impl Fn(&model::App) -> Vec<u32>,
+) -> Option<(model::App, Vec<u32>)> {
     let Some(app) = library.apps.iter().find(|found| found.id == app) else {
         eprintln!("apps: no App {app} in the library: nothing started");
         return None;
     };
     let start = app.start();
-    match addresses.open(&start) {
-        Ok(()) => {
+    let before = pids_of(app);
+    match addresses.start(&start) {
+        Ok(pids) => {
+            let started = pids.into_iter().filter(|pid| !before.contains(pid)).collect();
             eprintln!("apps: started {}: {start}", app.name);
-            Some(app.clone())
+            Some((app.clone(), started))
         }
         Err(why) => {
             eprintln!("apps: nothing took {start} ({why}): {} isn't started", app.name);
@@ -141,6 +154,38 @@ mod tests {
             addresses.opened,
             [r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", r"C:\Windows\System32\notepad.exe"]
         );
+    }
+
+    #[test]
+    fn an_app_started_records_only_the_pids_this_launch_started() {
+        let app = model::App {
+            id: 1,
+            name: "Calculator".into(),
+            kind: model::AppKind::Store,
+            target: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+            icon: None,
+            last_opened: 0,
+        };
+        let library = Library { apps: vec![app], ..Library::default() };
+        // The Store app was already running as pid 7; activation resumes it and starts pid 8 as well.
+        let mut addresses = Started { pids: vec![7, 8] };
+        let (_, started) = start_app_with(&library, 1, &mut addresses, |_| vec![7]).unwrap();
+        assert_eq!(started, [8], "only the pid this launch started is recorded");
+    }
+
+    #[derive(Default)]
+    struct Started {
+        pids: Vec<u32>,
+    }
+
+    impl Addresses for Started {
+        fn open(&mut self, _start: &model::Start) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn start(&mut self, _start: &model::Start) -> Result<Vec<u32>, String> {
+            Ok(self.pids.clone())
+        }
     }
 
     #[test]
