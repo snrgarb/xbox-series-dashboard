@@ -423,7 +423,10 @@ fn main() {
         if args.log_queue_sources {
             log_queue_sources(&args);
         }
-        window::run(&args, &given, library, store, as_shell.expect("made without --screenshot"));
+        let code = window::run(&args, &given, library, store, as_shell.expect("made without --screenshot"));
+        // Exit only now that window::run has dropped App and its destructors have run: Freezer's thaw, the
+        // Discord session, the Steam debugger's STANDIN_PORT file and the foreground hold must not be skipped.
+        std::process::exit(code);
     }
 }
 

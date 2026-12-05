@@ -513,7 +513,7 @@ pub fn run(
     library: Library,
     mut store: Store,
     as_shell: crate::as_shell::AsShell,
-) {
+) -> i32 {
     shell::log_wgpu();
     let event_loop = EventLoop::new().unwrap_or_else(|e| crate::fail(&format!("no display: {e}")));
     let mut dashboard = Dashboard::new(library);
@@ -710,11 +710,15 @@ pub fn run(
     event_loop.run_app(&mut app).expect("event loop");
     // A lost device ends the loop so the next start can make it again. Exiting non-zero tells the shell's
     // watchdog it was a crash: it starts the Dashboard again, rather than reading 0 as "Exit to desktop".
+    let code = exit_code(app.lost);
     if let Some(reason) = app.lost {
-        let code = exit_code(app.lost);
         eprintln!("window: {reason}; exiting {code} so the shell starts the Dashboard again");
-        std::process::exit(code);
     }
+    // App's destructors must run before the process ends: Freezer::drop thaws a frozen game, Discord's
+    // Session::drop writes the sign-in session out, the Steam debugger removes its STANDIN_PORT file, and
+    // Hold's drop lets go of the foreground. main() exits only once this has returned.
+    drop(app);
+    code
 }
 
 impl App {
