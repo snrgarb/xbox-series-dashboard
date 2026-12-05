@@ -157,7 +157,7 @@ fn power_is_the_same_over_a_game() {
         press(&mut guide, &[Up, Up, Right, Right, A]),
         [MOVE, MOVE, MOVE, MOVE, SELECT, CLOSED, Effect::Power(PowerCommand::Sleep)]
     );
-    assert_eq!(guide.playing(), Some(2), "the game is still running");
+    assert_eq!(guide.playing_place(), Some(2), "the game is still running");
 }
 
 #[test]

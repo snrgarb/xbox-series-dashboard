@@ -77,6 +77,11 @@ fn overlay_due(began: Instant, took: Duration) -> Instant {
     began + if took > SLOW_FRAME { took * (1 + SLOW_FRAME_REST) } else { took }
 }
 
+/// Whether the update may be installed now: only with no game running, a hidden one among them.
+fn update_can_install(running_game: Option<&model::Game>) -> bool {
+    running_game.is_none()
+}
+
 struct State {
     host: Host,
     config: wgpu::SurfaceConfiguration,
@@ -1368,8 +1373,7 @@ impl App {
                     let key = match &ask {
                         model::setup::SetUpAsk::Install(key) | model::setup::SetUpAsk::Remove(key) => key.clone(),
                     };
-                    let library = self.dashboard.library();
-                    let playing = self.dashboard.playing().and_then(|game| library.games.get(game));
+                    let playing = self.dashboard.running_game();
                     let playing = playing.filter(|game| game.source == key).map(|game| game.name.clone());
                     let proxy = self.proxy.clone();
                     self.set_up.ask(ask, playing.as_deref(), move || {
@@ -1378,7 +1382,8 @@ impl App {
                     self.show_clients();
                 }
                 Effect::InstallUpdate => {
-                    if self.dashboard.playing().is_some() {
+                    let install = update_can_install(self.dashboard.running_game());
+                    if !install {
                         eprintln!("update: Install refused while a game runs");
                     } else {
                         let proxy = self.proxy.clone();
@@ -1441,8 +1446,7 @@ impl App {
                 // Settings > Launchers (docs/spec/launchers.md): a launcher's games leave every list or come back at
                 // once; one switched on is read again, as Update now reads them all.
                 Effect::Launcher { key, on } => {
-                    let library = self.dashboard.library();
-                    let playing = self.dashboard.playing().and_then(|game| library.games.get(game)).cloned();
+                    let playing = self.dashboard.running_game().cloned();
                     let switched = self.store.set_launcher(&key, on, playing.as_ref());
                     if switched.is_some() {
                         self.store.tell_queue(::library::queue::Ask::Look);
@@ -2001,7 +2005,7 @@ impl ApplicationHandler for App {
         if self.updater.due(self.dashboard.options().daily_update_check) {
             self.check_for_updates("the daily check");
         }
-        if self.updater.owes_toast() && self.home_presented.is_some() && self.dashboard.playing().is_none() {
+        if self.updater.owes_toast() && self.home_presented.is_some() && self.dashboard.running_game().is_none() {
             if let Some(version) = self.updater.untold() {
                 eprintln!("update: {version} is ready: a Toast tells of it");
                 self.dashboard.notify(&format!(
@@ -2201,8 +2205,8 @@ impl ApplicationHandler for App {
                 Step::LaunchScreenGoes => {
                     self.dashboard.game_booted();
                     self.overlay_stale = true;
-                    let playing = self.dashboard.playing();
-                    self.store.game_booted(playing.and_then(|game| self.dashboard.library().games.get(game)));
+                    let playing = self.dashboard.running_game();
+                    self.store.game_booted(playing);
                 }
                 Step::Ended => {
                     // Whatever of it was frozen under the Guide has gone with it.
@@ -2503,7 +2507,7 @@ impl App {
                         let nothing_open = !self.dashboard.guide_open()
                             && self.dashboard.pages_up() == 0
                             && !self.dashboard.starting_up();
-                        if nothing_open && self.dashboard.playing().is_none() {
+                        if nothing_open && self.dashboard.running_game().is_none() {
                             event_loop.exit();
                         }
                         Button::B
@@ -2782,6 +2786,13 @@ mod tests {
         assert_eq!(hold.over_game(true, false), Over::SayNotFrozen);
         // Turned on again under the same Guide: frozen again.
         assert_eq!(hold.over_game(true, true), Over::Freeze);
+    }
+
+    #[test]
+    fn an_update_is_not_installed_while_a_game_runs_even_a_hidden_one() {
+        let game = model::Game { name: "Seal of Thorns".into(), ..model::Game::default() };
+        assert!(update_can_install(None));
+        assert!(!update_can_install(Some(&game)), "a game runs, hidden or not");
     }
 
     /// A launch's looks at the desktop (`shell::launch`): one a turn of the loop, 200 ms after the last at the

@@ -969,6 +969,26 @@ fn a_captcha_and_a_refusal_are_prompts_over_the_guide() {
     assert!(dashboard.guide().dialog().is_none());
 }
 
+#[test]
+fn a_captcha_prompt_survives_a_direct_messages_or_media_update_with_no_game_running() {
+    // With the Guide setting off the prompt is the whole Guide: a refresh must not close it under the user.
+    let mut dashboard = Dashboard::new(screens::fake_library());
+    dashboard.set_guide_enabled(false);
+    dashboard.set_direct(&ready(seven()));
+    dashboard.direct_event(&DirectEvent::Captcha);
+    assert!(dashboard.guide_open() && !dashboard.guide().panel_shown());
+    assert!(dashboard.guide().dialog().is_some());
+    // A DM arrives.
+    let mut next = ready(seven());
+    next.dms[1].unread = 2;
+    dashboard.set_direct(&next);
+    assert!(dashboard.guide_open() && dashboard.guide().dialog().is_some());
+    // The media changes.
+    dashboard.set_media(model::Media::default());
+    assert!(dashboard.guide_open() && dashboard.guide().dialog().is_some());
+    assert_eq!(dashboard.guide().dialog_title(), Some("Discord wants to check it's you"));
+}
+
 // ------------------------------------------------------------------------------------------------ privacy
 
 #[test]

@@ -1581,7 +1581,7 @@ fn a_launch_asks_the_shell_and_the_game_ending_brings_home_back_on_its_tile() {
     assert!(stage.dashboard.guide_open());
     stage.dashboard.advance(screens::CLOSE_AFTER_QUIT);
     assert!(!stage.dashboard.guide_open());
-    assert_eq!(stage.dashboard.playing(), None);
+    assert_eq!(stage.dashboard.playing_place(), None);
     assert_eq!(stage.dashboard.home_focus(), Focus::Recent(2));
 }
 

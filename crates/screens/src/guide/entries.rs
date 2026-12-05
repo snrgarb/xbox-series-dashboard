@@ -18,7 +18,7 @@ const GAMES: usize = 4;
 pub enum Kind {
     Home,
     MyGames,
-    /// The game that is running, by its place in the library.
+    /// The game that is running, by its place in the library: the shown games, then the hidden ones.
     Running(usize),
     /// A game played before, by its place in the library.
     Recent(usize),
@@ -118,7 +118,9 @@ fn profile_and_system(around: Around) -> Vec<Entry> {
 /// recently first (#345; a game before an App started in the same second).
 fn landing(library: &Library, playing: Option<usize>, running_apps: &[i64]) -> Vec<Entry> {
     let mut entries = vec![Entry::new(Kind::Home, "Home"), Entry::new(Kind::MyGames, "My games & apps")];
-    let running = playing.filter(|&game| game < library.games.len());
+    // A hidden game comes after the shown ones, as `playing` places it.
+    let game = |at: usize| library.games.get(at).or_else(|| library.hidden.get(at - library.games.len()));
+    let running = playing.filter(|&at| game(at).is_some());
     // Only an App started from the Dashboard is listed, running or not.
     let mut apps: Vec<(usize, &model::App)> =
         library.apps.iter().enumerate().filter(|(_, app)| app.last_opened > 0).collect();
@@ -128,11 +130,11 @@ fn landing(library: &Library, playing: Option<usize>, running_apps: &[i64]) -> V
     // before it.
     let mut opened = apps.iter().filter(|(_, app)| !up(app)).peekable();
     let mut recent = Vec::new();
-    for game in (0..library.recent(usize::MAX).len()).filter(|&game| Some(game) != running) {
-        while let Some(&(at, _)) = opened.next_if(|(_, app)| app.last_opened > library.games[game].last_played) {
+    for at in (0..library.recent(usize::MAX).len()).filter(|&at| Some(at) != running) {
+        while let Some(&(at, _)) = opened.next_if(|(_, app)| app.last_opened > library.games[at].last_played) {
             recent.push(Kind::App(at));
         }
-        recent.push(Kind::Recent(game));
+        recent.push(Kind::Recent(at));
     }
     recent.extend(opened.map(|&(at, _)| Kind::App(at)));
     let listed = running
@@ -143,8 +145,12 @@ fn landing(library: &Library, playing: Option<usize>, running_apps: &[i64]) -> V
         .take(GAMES);
     for (i, kind) in listed.enumerate() {
         let name = match kind {
-            Kind::Running(game) | Kind::Recent(game) => &library.games[game].name,
-            Kind::RunningApp(app) | Kind::App(app) => &library.apps[app].name,
+            Kind::Running(at) => match game(at) {
+                Some(game) => &game.name,
+                None => continue,
+            },
+            Kind::Recent(at) => &library.games[at].name,
+            Kind::RunningApp(at) | Kind::App(at) => &library.apps[at].name,
             _ => continue,
         };
         let entry = Entry::new(kind, name);
