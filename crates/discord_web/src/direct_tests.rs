@@ -10,7 +10,8 @@ use crate::tests::{captured, capturing};
 use crate::*;
 
 /// A web view that opens and says nothing until the test does. What the session sends it is read as it is sent (the
-/// poke the session makes after each command), so a test sees it at once; a Stop or SignOut ends it, as a host does.
+/// poke the session makes after each command), so a test sees it at once; a Stop ends it, as a host does, and a
+/// SignOut removes its own folder first.
 #[derive(Clone, Default)]
 struct Fake {
     tell: Arc<Mutex<Option<Tell>>>,
@@ -22,23 +23,27 @@ impl Backend for Fake {
         Ok("157.0.0.0 (fake)".into())
     }
 
-    fn spawn(&self, _: PathBuf, _: String, commands: Receiver<Command>, tell: Tell) -> Result<Spawned, String> {
+    fn spawn(&self, folder: PathBuf, _: String, commands: Receiver<Command>, tell: Tell) -> Result<Spawned, String> {
         *self.tell.lock().unwrap() = Some(tell.clone());
         let log = self.log.clone();
         let poke = move || {
             while let Ok(command) = commands.try_recv() {
-                let (said, ends) = match command {
-                    Command::Page(op) => (format!("{op:?}"), false),
-                    Command::Act(op) => (format!("{op:?}"), false),
+                let (said, ended) = match command {
+                    Command::Page(op) => (format!("{op:?}"), None),
+                    Command::Act(op) => (format!("{op:?}"), None),
                     Command::Type { text, clear } => {
-                        (format!("Type({} chars{})", text.chars().count(), if clear { ", clear" } else { "" }), false)
+                        (format!("Type({} chars{})", text.chars().count(), if clear { ", clear" } else { "" }), None)
                     }
-                    Command::Stop | Command::SignOut => ("other".to_string(), true),
-                    _ => ("other".to_string(), false),
+                    Command::Stop => ("other".to_string(), Some(None)),
+                    Command::SignOut => (
+                        "other".to_string(),
+                        Some(Some(crate::remove(&folder, 2, std::time::Duration::from_millis(10)))),
+                    ),
+                    _ => ("other".to_string(), None),
                 };
                 log.lock().unwrap().push(said);
-                if ends {
-                    tell(Report::Ended { signed_out: None });
+                if let Some(signed_out) = ended {
+                    tell(Report::Ended { signed_out });
                 }
             }
         };
@@ -963,6 +968,76 @@ fn voice_pictures_are_kept_on_disk_in_the_rpc_crates_art_cache() {
     fake2.page(&call_json(LOUNGE, 2, true, false));
     again.pump();
     assert_eq!(again.voice().call.as_ref().unwrap().people[1].avatar.as_deref(), Some(kept.as_path()));
+}
+
+/// A Call of `title` in a made-up server's channel, joined by the user alone.
+fn named_call(channel: &str, title: &str) -> String {
+    format!(
+        r#"{{"k":"voice","me":"Me Myself","channel":"{channel}","title":"{title}","guild":{{"id":"{PLACE}","name":"Secret Place","icon":"gh"}},"dm":false,"people":[{{"id":"9","name":"Me Myself","avatar":"","muted":false,"deafened":false,"me":true}}],"speaking":[],"mute":false,"deaf":false,"rtc":true,"in":true}}"#
+    )
+}
+
+#[test]
+fn a_profile_switch_starts_the_next_profile_empty_and_keeps_its_known_channels_apart() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut s, fake) = voice_session(data.path());
+    // Profile 7: a DM, a Call that becomes a Known channel, and a send still queued.
+    fake.page(&list(&[dm_json(ANA, "Ana Example", 1)]));
+    fake.page(&call_json(LOUNGE, 2, true, false));
+    s.pump();
+    assert_eq!(s.direct().dms.len(), 1);
+    assert_eq!(s.shortcuts().len(), 1);
+    s.ask_direct(send(1, "one"));
+    let a_known = data.path().join("discord-web").join("known-profile-7.json");
+    assert!(std::fs::read_to_string(&a_known).unwrap().contains("Secret Lounge"));
+    // Profile 8 has a session of its own to open.
+    std::fs::create_dir_all(folder(data.path(), 8)).unwrap();
+    std::fs::write(folder(data.path(), 8).join("Local State"), b"made up").unwrap();
+    s.set_profile(Some(8));
+    s.pump();
+    assert_eq!(s.web().state, WebState::Checking, "8's web view opens");
+    assert!(s.reader.dms.is_none() && s.reader.voice.is_none(), "none of 7's page is held");
+    assert!(s.direct().dms.is_empty() && s.direct().open.is_none() && s.direct().rings.is_empty());
+    assert!(s.shortcuts().is_empty() && s.me().is_none() && s.acts.idle(), "none of 7's voice and acts are held");
+    // Profile 8 is its own person: signed in, with its own stores and DMs.
+    fake.say(Report::State(WebState::SignedIn));
+    fake.page(VOICE_OK);
+    fake.page(&list(&[dm_json(BO, "Bo Example", 0)]));
+    s.pump();
+    assert_eq!(s.direct().state, DirectState::Ready);
+    assert_eq!(s.direct().dms.iter().map(|dm| dm.id.as_str()).collect::<Vec<_>>(), [BO], "7's DMs did not carry over");
+    // Its own Call: 7's Known channels are never written into 8's file.
+    fake.page(&named_call("500000000000000009", "Quiet Room"));
+    s.pump();
+    assert_eq!(s.shortcuts().len(), 1);
+    assert_eq!((s.shortcuts()[0].id.as_str(), s.shortcuts()[0].name.as_str()), ("500000000000000009", "Quiet Room"));
+    let b_known = data.path().join("discord-web").join("known-profile-8.json");
+    let written = std::fs::read_to_string(&b_known).unwrap();
+    assert!(written.contains("Quiet Room"));
+    assert!(!written.contains("Secret Lounge"), "7's Known channel is not in 8's file");
+    assert!(std::fs::read_to_string(&a_known).unwrap().contains("Secret Lounge"), "7's own file stays");
+}
+
+#[test]
+fn a_sign_out_finishing_after_a_profile_switch_touches_only_its_own_profile() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut s, fake) = signed_in(data.path());
+    let a_known = data.path().join("discord-web").join("known-profile-7.json");
+    std::fs::write(&a_known, "7's own").unwrap();
+    std::fs::create_dir_all(folder(data.path(), 8)).unwrap();
+    std::fs::write(folder(data.path(), 8).join("Local State"), b"made up").unwrap();
+    let b_known = data.path().join("discord-web").join("known-profile-8.json");
+    std::fs::write(&b_known, "8's own").unwrap();
+    // 7's sign-out is asked, then the Profile shown changes to 8 before it finishes.
+    s.ask(WebAsk::SignOut);
+    s.set_profile(Some(8));
+    s.pump();
+    assert!(!a_known.exists(), "7's Known channels go with 7's sign-out");
+    assert!(!folder(data.path(), 7).exists(), "7's session folder is gone");
+    assert_eq!(std::fs::read_to_string(&b_known).unwrap(), "8's own", "8's file is not touched");
+    assert!(folder(data.path(), 8).join("Local State").exists(), "8's session folder stays");
+    assert_eq!(s.web().state, WebState::Checking, "8's web view opens");
+    drop(fake);
 }
 
 #[test]
