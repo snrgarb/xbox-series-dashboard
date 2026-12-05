@@ -22,6 +22,10 @@ use crate::{fail, Args};
 /// The folder in the data folder whose pictures a Profile may wear, as the Bundle's Gamerpics folder.
 const GAMERPICS: &str = "Gamerpics";
 
+/// What the user is told when a thread that follows the library or the Queue has stopped before it was done.
+const STOPPED_THREAD: &str =
+    "The library couldn't be updated in the background. The Dashboard is still showing what it had.";
+
 #[derive(Default)]
 pub struct Store {
     database: Option<Database>,
@@ -424,9 +428,20 @@ impl Store {
     }
 
     /// What the thread that follows the Queue has said since this was last asked: the Queue, and a new snapshot of
-    /// the library when a source read again changed it.
+    /// the library when a source read again changed it. A thread that stopped is said in the log, and the user is
+    /// told once.
     pub fn queue_update(&mut self) -> Option<library::queue::Update> {
-        let mut update = self.queue.as_ref()?.take()?;
+        let taken = self.queue.as_ref()?.take();
+        let mut update = match taken {
+            Ok(Some(update)) => update,
+            Ok(None) => return None,
+            Err(_) => {
+                self.queue = None;
+                eprintln!("queue: the thread that follows the Queue stopped");
+                self.notices.push(STOPPED_THREAD.to_string());
+                return None;
+            }
+        };
         // A snapshot the thread took carries what every snapshot here does: the Store apps listed, the pictures.
         if let Some(library) = &mut update.library {
             self.dress(library);
@@ -454,9 +469,20 @@ impl Store {
     }
 
     /// What the thread that follows achievements has said since this was last asked: unlocks to tell of, and a new
-    /// snapshot of the library when the totals changed.
+    /// snapshot of the library when the totals changed. A thread that stopped is said in the log, and the user is
+    /// told once.
     pub fn achievements_update(&mut self) -> Option<library::achievements::Update> {
-        let mut update = self.achievements.as_ref()?.take()?;
+        let taken = self.achievements.as_ref()?.take();
+        let mut update = match taken {
+            Ok(Some(update)) => update,
+            Ok(None) => return None,
+            Err(_) => {
+                self.achievements = None;
+                eprintln!("achievements: the thread that follows achievements stopped");
+                self.notices.push(STOPPED_THREAD.to_string());
+                return None;
+            }
+        };
         if let Some(library) = &mut update.library {
             self.dress(library);
         }
@@ -568,11 +594,7 @@ impl Store {
                 Err(TryRecvError::Empty) => self.synced = Some(synced),
                 Err(TryRecvError::Disconnected) => {
                     eprintln!("library: the thread that syncs stopped before it said what it changed");
-                    self.notices.push(
-                        "The library couldn't be updated in the background. The Dashboard is still showing what \
-                         it had."
-                            .to_string(),
-                    );
+                    self.notices.push(STOPPED_THREAD.to_string());
                 }
             }
         }
@@ -1178,6 +1200,31 @@ mod tests {
         assert!(notices[0].contains("couldn't be updated"), "{notices:?}");
         // Once: the receiver has gone, so a later turn has nothing to say about it again.
         assert_eq!(store.changed(), None);
+        assert!(store.take_notices().is_empty());
+    }
+
+    #[test]
+    fn a_queue_thread_that_stopped_is_a_failure_the_user_is_told_of_once() {
+        let mut store = super::Store { queue: Some(library::queue::Handle::stopped()), ..super::Store::default() };
+        assert!(store.queue_update().is_none());
+        let notices = store.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("couldn't be updated"), "{notices:?}");
+        // Once: the handle has gone, so a later turn has nothing to say about it again.
+        assert!(store.queue_update().is_none());
+        assert!(store.take_notices().is_empty());
+    }
+
+    #[test]
+    fn an_achievements_thread_that_stopped_is_a_failure_the_user_is_told_of_once() {
+        let mut store =
+            super::Store { achievements: Some(library::achievements::Handle::stopped()), ..super::Store::default() };
+        assert_eq!(store.achievements_update(), None);
+        let notices = store.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("couldn't be updated"), "{notices:?}");
+        // Once: the handle has gone, so a later turn has nothing to say about it again.
+        assert_eq!(store.achievements_update(), None);
         assert!(store.take_notices().is_empty());
     }
 

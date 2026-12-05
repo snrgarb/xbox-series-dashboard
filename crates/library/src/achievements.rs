@@ -17,7 +17,7 @@
 //! Totals are this PC's, as the Bundle's are, not a Profile's own: every Profile shows the same.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -497,26 +497,46 @@ pub struct Handle {
     updates: Receiver<Update>,
 }
 
+/// The thread that sends a [`Handle`]'s updates has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disconnected;
+
 impl Handle {
     pub fn ask(&self, ask: Ask) {
         let _ = self.asks.send(ask);
     }
 
-    /// Everything the thread has said since this was last asked, as one: every unlock in turn, the latest snapshot.
-    pub fn take(&self) -> Option<Update> {
+    /// Everything the thread has said since this was last asked, as one: every unlock in turn, the latest snapshot;
+    /// an error when the thread that sends them has stopped.
+    pub fn take(&self) -> Result<Option<Update>, Disconnected> {
         let mut all: Option<Update> = None;
-        while let Ok(update) = self.updates.try_recv() {
-            let mut so_far = all.take().unwrap_or_default();
-            so_far.unlocked.extend(update.unlocked);
-            so_far.library = update.library.or(so_far.library);
-            for game in update.icons {
-                if !so_far.icons.contains(&game) {
-                    so_far.icons.push(game);
+        loop {
+            match self.updates.try_recv() {
+                Ok(update) => {
+                    let mut so_far = all.take().unwrap_or_default();
+                    so_far.unlocked.extend(update.unlocked);
+                    so_far.library = update.library.or(so_far.library);
+                    for game in update.icons {
+                        if !so_far.icons.contains(&game) {
+                            so_far.icons.push(game);
+                        }
+                    }
+                    all = Some(so_far);
                 }
+                Err(TryRecvError::Empty) => return Ok(all),
+                // What it said just before it stopped is taken; the next look finds it gone.
+                Err(TryRecvError::Disconnected) if all.is_some() => return Ok(all),
+                Err(TryRecvError::Disconnected) => return Err(Disconnected),
             }
-            all = Some(so_far);
         }
-        all
+    }
+
+    /// A handle for a thread that has already stopped: what a store holds until it is told.
+    #[doc(hidden)]
+    pub fn stopped() -> Self {
+        let (asks, _) = mpsc::channel();
+        let (_, updates) = mpsc::channel();
+        Self { asks, updates }
     }
 }
 
