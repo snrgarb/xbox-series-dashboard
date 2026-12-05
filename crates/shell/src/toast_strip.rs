@@ -80,7 +80,7 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     use super::{Gpu, STRIP_HEIGHT};
-    use crate::overlay::win::{configure, Composition};
+    use crate::overlay::win::Composition;
     use crate::wide;
 
     /// Whether the window takes notifications other programs post to it: only when the Dashboard was started
@@ -287,7 +287,7 @@ mod win {
             config.format = format;
             config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
             config.present_mode = wgpu::PresentMode::Fifo;
-            if let Some(error) = configure(gpu, &surface, &config) {
+            if let Some(error) = render::gpu::configure_surface(gpu, &surface, &config) {
                 log(&format!("the swap chain could not be made: {error}"));
                 return None;
             }
@@ -427,7 +427,7 @@ mod win {
             if (self.config.width, self.config.height) != self.place.size {
                 let mut config = self.config.clone();
                 (config.width, config.height) = self.place.size;
-                if let Some(error) = configure(gpu, surface, &config) {
+                if let Some(error) = render::gpu::configure_surface(gpu, surface, &config) {
                     let size = format!("{}x{}", config.width, config.height);
                     self.give_up(&format!("the swap chain could not be made {size}: {error}"));
                     return None;
@@ -442,7 +442,7 @@ mod win {
                 }
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    match configure(gpu, surface, &self.config) {
+                    match render::gpu::configure_surface(gpu, surface, &self.config) {
                         Some(error) => self.give_up(&format!("the swap chain could not be made again: {error}")),
                         None => unsafe { composition.commit() },
                     }
