@@ -77,7 +77,7 @@ fn quitting() -> Dashboard {
 fn a_on_the_running_game_closes_the_guide_and_shows_the_game() {
     let mut guide = on_running_game();
     assert_eq!(press(&mut guide, &[A]), [SELECT, CLOSED, Effect::ShowGame]);
-    assert!(!guide.guide_open() && guide.playing() == Some(RUNNING));
+    assert!(!guide.guide_open() && guide.playing_place() == Some(RUNNING));
 }
 
 // ---- Quit: graceful, ten seconds, Force quit.
@@ -168,7 +168,7 @@ fn cancel_and_b_leave_the_game_running_and_the_quit_is_over() {
         after(&mut guide, QUIT_TIMEOUT);
         assert_eq!(press(&mut guide, buttons).last(), Some(&PROMPT_CLOSE), "{what}");
         assert!(guide.guide_open() && guide.guide().dialog().is_none(), "{what}");
-        assert!(!guide.quitting() && guide.playing() == Some(RUNNING), "{what}");
+        assert!(!guide.quitting() && guide.playing_place() == Some(RUNNING), "{what}");
         assert_eq!(after(&mut guide, 60.0), [], "{what}: it is not asked about again");
         // It can be quit anew.
         assert_eq!(press(&mut guide, &[Menu, A]), [PROMPT_OPEN, SELECT, Effect::QuitGame], "{what}");
@@ -259,7 +259,7 @@ fn a_recent_game_while_another_runs_asks_quit_x_and_start_y() {
     assert_eq!(press(&mut guide, &[Down, A]), [MOVE, PROMPT_CLOSE]);
     assert_eq!((guide.guide().dialog(), guide.guide().focus()), (None, ON_HALO));
     assert_eq!(press(&mut guide, &[A, B]), [SELECT, PROMPT_OPEN, PROMPT_CLOSE]);
-    assert!(guide.guide_open() && !guide.quitting() && guide.playing() == Some(RUNNING));
+    assert!(guide.guide_open() && !guide.quitting() && guide.playing_place() == Some(RUNNING));
     assert_eq!(press(&mut guide, &[Up]), [MOVE]);
 }
 
@@ -351,7 +351,7 @@ fn home_from_the_guide_over_a_game_brings_the_dashboard_in_front_of_it() {
     assert_eq!(press(&mut guide, &[Guide, A])[1..], [SELECT, CLOSED, Effect::ShowHome]);
     assert!(!guide.guide_open());
     assert!(guide.in_front_of_game() && !guide.home_covered(), "Home draws again");
-    assert_eq!(guide.playing(), Some(RUNNING), "the game runs on behind it");
+    assert_eq!(guide.playing_place(), Some(RUNNING), "the game runs on behind it");
     // Home takes the pad again.
     assert_eq!(press(&mut guide, &[Down]), [Effect::Sound(Sound::Move)]);
     assert_eq!(guide.home_focus(), screens::home::Focus::Recent(0));
@@ -364,7 +364,7 @@ fn home_from_the_guide_with_no_game_running_still_asks_for_the_dashboard_in_fron
     let mut guide = Dashboard::new(screens::fake_library());
     assert_eq!(press(&mut guide, &[Guide, A])[1..], [SELECT, CLOSED, Effect::ShowHome]);
     assert!(!guide.guide_open());
-    assert_eq!(guide.playing(), None);
+    assert_eq!(guide.playing_place(), None);
     // Home has the pad.
     assert_eq!(press(&mut guide, &[Down]), [Effect::Sound(Sound::Move)]);
 }
@@ -380,7 +380,7 @@ fn downloads_from_the_guide_over_a_game_opens_manage_queue_in_front_of_it() {
     assert_eq!(press(&mut guide, &[Button::Right, A])[1..], [SELECT, CLOSED, Effect::ShowHome]);
     assert!(!guide.guide_open() && guide.page() == Some("ManageQueue"));
     assert!(guide.in_front_of_game() && !guide.home_covered(), "the Dashboard is in front of the game");
-    assert_eq!(guide.playing(), Some(RUNNING), "the game runs on behind it");
+    assert_eq!(guide.playing_place(), Some(RUNNING), "the game runs on behind it");
     // B closes the page onto Home, still in front of the game.
     press(&mut guide, &[B]);
     assert_eq!(guide.page(), None);
@@ -457,7 +457,7 @@ fn a_game_ending_behind_the_dashboard_leaves_it_at_home() {
     press(&mut home, &[Guide, A]);
     home.game_ended();
     assert_eq!(home.take_effects(), []);
-    assert!(!home.in_front_of_game() && !home.home_covered() && home.playing().is_none());
+    assert!(!home.in_front_of_game() && !home.home_covered() && home.playing_place().is_none());
 }
 
 // ---- A game ending with the Guide open.
@@ -478,7 +478,7 @@ fn a_game_ending_by_itself_leaves_the_guide_open_and_its_list_without_the_game()
     assert!(guide.guide_open());
     // Closing it then lands on Home: nothing is running to go back to.
     assert_eq!(press(&mut guide, &[B]), [CLOSED]);
-    assert!(!guide.home_covered() && guide.playing().is_none());
+    assert!(!guide.home_covered() && guide.playing_place().is_none());
     assert_eq!(guide.home_focus(), screens::home::Focus::Recent(RUNNING));
 }
 

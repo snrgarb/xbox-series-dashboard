@@ -218,7 +218,7 @@ fn a_on_the_running_game_goes_back_to_it() {
     assert!(!guide.guide_open());
     // To the game's own window, whatever the Guide opened over.
     assert_eq!(asked(&mut guide), [Effect::GuideClosed, Effect::ShowGame]);
-    assert_eq!(guide.playing(), Some(2));
+    assert_eq!(guide.playing_place(), Some(2));
 }
 
 #[test]

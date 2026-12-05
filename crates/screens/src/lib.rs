@@ -1,4 +1,4 @@
-﻿//! The Dashboard's core: every screen and what is open, with no window and nothing of Windows in it. The executable
+//! The Dashboard's core: every screen and what is open, with no window and nothing of Windows in it. The executable
 //! feeds it the pad's presses and what the shell saw happen (a game started, it ended), draws it each frame, and
 //! carries out the effects it asks for. Tests do the same with no window at all.
 //!
@@ -421,14 +421,15 @@ impl Dashboard {
         &self.library
     }
 
-    /// The game running, by the key that outlives a snapshot: hidden or not.
-    fn running_game(&self) -> Option<&model::Game> {
+    /// The game running, by the key that outlives a snapshot: hidden or not. None when no game runs.
+    pub fn running_game(&self) -> Option<&model::Game> {
         let key = self.playing.as_ref()?;
         self.library.games.iter().chain(&self.library.hidden).find(|game| game.is(key))
     }
 
-    /// The running game's place among the games the lists show, if it is one of them.
-    fn playing_place(&self) -> Option<usize> {
+    /// The running game's place among the games the lists show, if it is one of them: for drawing and focus.
+    /// A hidden game has none, so [`Dashboard::running_game`] is what says a game runs.
+    pub fn playing_place(&self) -> Option<usize> {
         let key = self.playing.as_ref()?;
         self.library.games.iter().position(|game| game.is(key))
     }
@@ -2496,10 +2497,6 @@ impl Dashboard {
         self.home.focus()
     }
 
-    pub fn playing(&self) -> Option<usize> {
-        self.playing_place()
-    }
-
     /// What the clock reads.
     fn clock(&self) -> String {
         self.clock.clone().unwrap_or_else(|| chrono::Local::now().format("%-I:%M %p").to_string())
@@ -2991,8 +2988,24 @@ mod tests {
 
         assert_eq!(dashboard.home_focus(), Focus::Recent(0));
         assert_eq!(dashboard.focused_game().map(|g| dashboard.library().games[g].key()), Some(focused));
-        assert_eq!(dashboard.playing().map(|g| dashboard.library().games[g].key()), Some(playing));
+        assert_eq!(dashboard.playing_place().map(|g| dashboard.library().games[g].key()), Some(playing));
         assert_eq!(dashboard.profile().gamertag, "Someone Else");
+    }
+
+    #[test]
+    fn a_running_game_hidden_after_it_started_is_still_the_one_running() {
+        let mut dashboard = Dashboard::new(fake_library());
+        dashboard.launch_started(4);
+        let running = dashboard.library().games[4].key();
+
+        // The game is hidden from every list: it leaves the shown games, kept among the hidden ones.
+        let mut next = fake_library();
+        let hidden = next.games.remove(4);
+        next.hidden.push(hidden);
+        dashboard.set_library(next);
+
+        assert_eq!(dashboard.playing_place(), None, "it is in no list");
+        assert_eq!(dashboard.running_game().map(|game| game.key()), Some(running), "it still runs");
     }
 
     #[test]
