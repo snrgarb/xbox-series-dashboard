@@ -359,6 +359,19 @@ fn work(queue: &Queue, tx: &Sender<Loaded>, wake: &(dyn Fn() + Send + Sync)) {
     }
 }
 
+/// Scales `image` down so neither side is over `max`, keeping its aspect ratio: clamping one side only let a very
+/// tall or very wide picture through as a texture larger than the device allows.
+fn fit(image: RgbaImage, max: u32, filter: FilterType) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    if width <= max && height <= max {
+        return image;
+    }
+    let scale = f64::from(max) / f64::from(width.max(height));
+    let width = ((f64::from(width) * scale).round() as u32).max(1).min(max);
+    let height = ((f64::from(height) * scale).round() as u32).max(1).min(max);
+    image::imageops::resize(&image, width, height, filter)
+}
+
 fn decode(key: &ArtKey) -> image::ImageResult<Vec<RgbaImage>> {
     if let Kind::Painted(Painter(paint)) = key.kind {
         return Ok(vec![paint()]);
@@ -370,13 +383,6 @@ fn decode(key: &ArtKey) -> image::ImageResult<Vec<RgbaImage>> {
         None => image::ImageReader::open(&key.path)?.with_guessed_format()?.decode()?,
     }
     .into_rgba8();
-    let fit = |image: RgbaImage, max: u32, filter| {
-        if image.width() <= max {
-            return image;
-        }
-        let height = (image.height() as u64 * max as u64 / image.width() as u64).max(1) as u32;
-        image::imageops::resize(&image, max, height, filter)
-    };
     Ok(match key.kind {
         Kind::Thumb(max) => {
             let mut mips = vec![fit(image, max, FilterType::CatmullRom)];
@@ -408,6 +414,24 @@ mod tests {
     /// 16 MB: over the bytes a frame uploads past its first piece.
     fn big() -> RgbaImage {
         RgbaImage::new(2048, 2048)
+    }
+
+    #[test]
+    fn fit_clamps_a_very_tall_picture_by_its_height_and_keeps_the_aspect_ratio() {
+        let tall = fit(RgbaImage::new(100, 100_000), 4_000, FilterType::Triangle);
+        assert_eq!(tall.dimensions(), (4, 4_000));
+    }
+
+    #[test]
+    fn fit_clamps_a_very_wide_picture_by_its_width_and_keeps_the_aspect_ratio() {
+        let wide = fit(RgbaImage::new(100_000, 100), 4_000, FilterType::Triangle);
+        assert_eq!(wide.dimensions(), (4_000, 4));
+    }
+
+    #[test]
+    fn fit_leaves_a_picture_within_the_limit_as_it_is() {
+        let small = fit(RgbaImage::new(100, 50), 120, FilterType::Triangle);
+        assert_eq!(small.dimensions(), (100, 50));
     }
 
     #[test]
