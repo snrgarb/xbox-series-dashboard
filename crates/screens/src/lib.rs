@@ -1070,9 +1070,9 @@ impl Dashboard {
             && !self.pages.is_empty()
     }
 
-    /// What a physical keyboard typed that is text's: letters, Space, Backspace. It goes to the page that has the
-    /// pad, if that takes text now (text entry; Search). False if nothing took it: Backspace is then B, as it is
-    /// everywhere else, and anything else nothing.
+    /// What a physical keyboard typed that is text's: letters, Space, Backspace, and a Paste. It goes to the page
+    /// that has the pad, if that takes text now (text entry; Search). False if nothing took it: Backspace is then B,
+    /// as it is everywhere else, and anything else nothing.
     pub fn typed(&mut self, typed: keyboard::Typed) -> bool {
         // The key that wakes the Idle screen types nothing.
         if self.idle.typed(self.now) {
@@ -1808,6 +1808,13 @@ impl Dashboard {
     /// How many pages are up over Home.
     pub fn pages_up(&self) -> usize {
         self.pages.depth()
+    }
+
+    /// Whether text entry is open: a page that takes text has the pad (Search, a TextEntry), or Discord's reply box
+    /// is over the Guide. The clipboard is read for a Paste only then.
+    pub fn text_entry_open(&self) -> bool {
+        (self.writing.is_some() && self.guide.is_open())
+            || (self.page_has_pad() && self.pages.top().is_some_and(|page| page.takes_text()))
     }
 
     /// The game, by its id in the library database, whose whole list of achievements an Achievements page that is
@@ -2968,6 +2975,22 @@ mod tests {
         for &button in buttons {
             dashboard.press(Press { button, repeat: false });
         }
+    }
+
+    #[test]
+    fn a_paste_with_nothing_taking_text_does_nothing() {
+        let mut dashboard = Dashboard::new(fake_library());
+        assert!(!dashboard.typed(keyboard::Typed::Paste("\"C:\\Games\\Tern\\tern.exe\"")));
+    }
+
+    #[test]
+    fn text_entry_is_open_only_where_a_page_takes_text() {
+        let mut dashboard = Dashboard::new(fake_library());
+        assert!(!dashboard.text_entry_open(), "Home takes no text");
+        dashboard.open_page(Open::Search);
+        assert!(dashboard.text_entry_open(), "Search takes text");
+        dashboard.close_page();
+        assert!(!dashboard.text_entry_open(), "and Home takes none again");
     }
 
     #[test]

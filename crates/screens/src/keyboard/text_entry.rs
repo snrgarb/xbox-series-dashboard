@@ -147,6 +147,10 @@ impl Page for TextEntry {
         true
     }
 
+    fn takes_text(&self) -> bool {
+        true
+    }
+
     fn pad(&mut self, button: Button, down: bool) {
         if down {
             self.board.hold(button);

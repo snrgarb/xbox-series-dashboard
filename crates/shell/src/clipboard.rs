@@ -1,6 +1,6 @@
-//! The Windows clipboard's text, for Settings > Discord's Paste (docs/spec/settings.md, 6.9): `Some("")` for a
-//! clipboard with no text (Paste then forgets the field, as the Bundle's does), None while another program holds it
-//! open (Paste then pastes nothing). Anywhere but Windows there is no clipboard: None.
+//! The Windows clipboard's text: what Ctrl+V and Shift+Insert paste into text entry (docs/spec/search.md, 8.4) and
+//! what Settings > Discord's Paste once took. `Some("")` for a clipboard with no text (nothing is pasted), None while
+//! another program holds it open (nothing is pasted either). Anywhere but Windows there is no clipboard: None.
 
 /// The clipboard's text as it is now.
 pub fn text() -> Option<String> {
