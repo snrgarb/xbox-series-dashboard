@@ -21,13 +21,20 @@ impl Gpu {
     }
 }
 
-/// Which kind of error a count is kept for, so a flood of one is logged once rather than every frame.
+/// Which kind of error a count is kept for, so a flood of one is logged at 1, 2, 4, 8, ... rather than every frame.
 const OUT_OF_MEMORY: usize = 0;
 const VALIDATION: usize = 1;
 const INTERNAL: usize = 2;
 
-/// Catches what wgpu would panic on: errors no error scope handled are logged (once per kind, the rest counted),
-/// and a lost device is logged and flagged for the window's loop to act on. A shell's one bad frame must not end it.
+/// Whether a device-lost reason means the device is really gone. `Destroyed` is what wgpu reports when the device
+/// was dropped on a normal exit (or after an offscreen frame), so it must not flag a loss nor end the window's loop.
+fn device_is_lost(reason: wgpu::DeviceLostReason) -> bool {
+    reason != wgpu::DeviceLostReason::Destroyed
+}
+
+/// Catches what wgpu would panic on: errors no error scope handled are logged when their count is a power of two
+/// (1, 2, 4, 8, ...), with the latest message, and a lost device is logged and flagged for the window's loop to act
+/// on. A shell's one bad frame must not end it.
 fn catch_errors(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
     let said = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -37,15 +44,42 @@ fn catch_errors(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
             wgpu::Error::Internal { .. } => ("internal", INTERNAL),
         };
         let count = said[at].fetch_add(1, Ordering::SeqCst) + 1;
-        if count == 1 {
-            eprintln!("gpu: ERROR: {kind}: {error}; further errors of this kind are counted, not logged");
+        // Again at 2, 4, 8, ...: a flood of one kind does not fill the log, and a later different error of that
+        // kind is still seen, with its message.
+        if count.is_power_of_two() {
+            eprintln!("gpu: ERROR: {kind} (error {count} of this kind): {error}");
         }
     }));
     let lost = lost.clone();
     device.set_device_lost_callback(move |reason, message| {
+        if !device_is_lost(reason) {
+            eprintln!("gpu: the device was destroyed (a normal exit), not lost: {message}");
+            return;
+        }
         lost.store(true, Ordering::SeqCst);
         eprintln!("gpu: ERROR: the device was lost ({reason:?}): {message}");
     });
+}
+
+/// Configures `surface` from `config` inside error scopes for out-of-memory, internal and validation errors, so a
+/// refused swap chain comes back as a message rather than an uncaptured error that would panic. Home's window and
+/// the Overlay's and Toast strip's swap chains all go through it.
+pub fn configure_surface(
+    gpu: &Gpu,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Option<String> {
+    let filters = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation];
+    let scopes = filters.map(|filter| gpu.device.push_error_scope(filter));
+    surface.configure(&gpu.device, config);
+    // Popped in the reverse of the order they were pushed in.
+    let mut errors = Vec::new();
+    for scope in scopes.into_iter().rev() {
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            errors.push(error.to_string());
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("; "))
 }
 
 /// DX12 on Windows, Vulkan elsewhere.
@@ -107,4 +141,17 @@ pub fn init(instance: Instance, surface: Option<&wgpu::Surface<'_>>) -> Gpu {
     let lost = Arc::new(AtomicBool::new(false));
     catch_errors(&device, &lost);
     Gpu { instance, adapter, device, queue, lost }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_is_lost;
+
+    #[test]
+    fn a_destroyed_device_is_not_a_lost_one() {
+        // wgpu 30 has two reasons: `Destroyed` is the device being dropped on a normal exit (or after an offscreen
+        // frame), and must not end a loop or log an error; anything else is a real loss.
+        assert!(!device_is_lost(wgpu::DeviceLostReason::Destroyed), "dropped on a normal exit");
+        assert!(device_is_lost(wgpu::DeviceLostReason::Unknown), "a driver reset or TDR");
+    }
 }
