@@ -163,7 +163,9 @@ Heroic's, which drives gogdl the same way):
   (no prompt, a bigger blast radius), turn UAC's prompt for administrators down to "without the secure desktop" (then a
   pad mapper can press Yes), or skip the set-up step for games whose build asks for it (most run without it).
 - *Pause* stops gogdl (it keeps `.gogdl-resume` in the game's folder), *Resume* runs the download again, *Cancel*
-  deletes the folders the install made (those not there before it began) and the manifest and support files.
+  deletes the one folder the install made (not there before it began; found by its `goggame-<id>.info` or, before that
+  is written, by the folder name gogdl's `info` gave and the record that it was absent at the start) and the manifest and
+  support files.
 - *Uninstall* is the game's own `unins000.exe /VERYSILENT /dir=<folder>` (Heroic's, elevated only where Windows asks),
   then what is left of the folder, the manifest, the support files and the record deleted. A GOG game the Dashboard
   did not install through gogdl is uninstalled as before, its uninstaller asking the user.
