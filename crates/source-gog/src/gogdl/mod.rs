@@ -194,6 +194,22 @@ pub struct Gogdl {
     downloads: Downloads,
 }
 
+/// Removes the game's reserved place in the Queue unless its job was started: an install thread that ends first,
+/// with an error or a panic, drops this, so no reserve outlives the thread that was going to fill it.
+struct ReleaseUnlessStarted {
+    downloads: Downloads,
+    id: String,
+    started: bool,
+}
+
+impl Drop for ReleaseUnlessStarted {
+    fn drop(&mut self) {
+        if !self.started {
+            self.downloads.release(&self.id);
+        }
+    }
+}
+
 impl Gogdl {
     pub fn new(route: HelperRoute) -> Self {
         Self { route, downloads: Downloads::new(LOG) }
@@ -273,6 +289,7 @@ impl Gogdl {
         let me = self.clone();
         let game = id.to_string();
         std::thread::spawn(move || {
+            let mut held = ReleaseUnlessStarted { downloads: me.downloads.clone(), id: game.clone(), started: false };
             // Where this install went and the folder gogdl makes there, for Cancel. `base` is shared with other games
             // and Epic, so the folder is never found by comparing it with what was there before: the name is the one
             // gogdl's own `info` says (`folder_name`), and whether that folder was there when this install started.
@@ -290,8 +307,9 @@ impl Gogdl {
             if let Err(e) = remember(me.home(), &game, &base, name.as_deref()) {
                 eprintln!("{LOG}: {game}: {} could not be written: {e}", me.pending_file(&game).display());
             }
-            if let Err(why) = me.run_download(program, &game, &base, info, true) {
-                eprintln!("{LOG}: {game}: {why}");
+            match me.run_download(program, &game, &base, info, true) {
+                Ok(()) => held.started = true,
+                Err(why) => eprintln!("{LOG}: {game}: {why}"),
             }
         });
         Ok(())
@@ -441,7 +459,7 @@ impl Gogdl {
         ];
         let what = format!("{id}: info");
         let (_, lines) =
-            downloads::run_to_end(LOG, &what, &program, &args, &self.env(), Duration::from_secs(120)).ok()?;
+            downloads::run_to_end(LOG, &what, &program, &args, &self.env(), Duration::from_secs(30)).ok()?;
         lines.iter().rev().find_map(|line| serde_json::from_str::<Value>(line).ok().filter(Value::is_object))
     }
 

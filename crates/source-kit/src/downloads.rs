@@ -174,7 +174,8 @@ impl Downloads {
     }
 
     /// Starts the job a [`reserve`](Self::reserve) held the game for. Refused, with nothing started, when the Queue
-    /// cancelled it while the install was getting ready: its cleanup is done instead.
+    /// cancelled it while the install was getting ready: its cleanup is done instead. A job that could not be started
+    /// leaves the Queue at once, its cleanup done too if Cancel was asked for in the meantime.
     pub fn start_reserved(&self, id: &str, run: Run) -> Result<(), String> {
         let log = self.log;
         let mut map = self.map();
@@ -194,7 +195,39 @@ impl Downloads {
         if !download.pending || download.stopper.is_some() || download.phase == Phase::Finishing {
             return Err("it is already under way".into());
         }
-        self.launch(id, run, download)
+        match self.launch(id, run, download) {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                let download = map.remove(id).unwrap_or_default();
+                drop(map);
+                if let Some(Asked::Cancel(cleanup)) = download.asked {
+                    cleanup();
+                    eprintln!("{log}: {id}: cancelled before it started, and what it fetched deleted");
+                } else {
+                    eprintln!("{log}: {id}: its job could not be started: left the Queue");
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Removes the game's place in the Queue if its job never started, running the cleanup Cancel asked for while it
+    /// waited. An install thread that ends before [`start_reserved`](Self::start_reserved) succeeds calls this, so a
+    /// reserve cannot outlive the thread that was going to fill it. A download under way is left alone.
+    pub fn release(&self, id: &str) {
+        let mut map = self.map();
+        let Some(download) = map.get(id) else { return };
+        if !download.pending {
+            return;
+        }
+        let download = map.remove(id).unwrap_or_default();
+        drop(map);
+        if let Some(Asked::Cancel(cleanup)) = download.asked {
+            cleanup();
+            eprintln!("{}: {id}: cancelled before it started, and what it fetched deleted", self.log);
+        } else {
+            eprintln!("{}: {id}: ended before its job started: left the Queue", self.log);
+        }
     }
 
     /// Starts the job for `download`, its place in the Queue already held.
@@ -468,5 +501,65 @@ mod tests {
         // Ended with 0, and the store's records say it is not there: dropped all the same.
         downloads.start("j", run("exit 0", || Err("it is not in installed.json".into()))).unwrap();
         assert!(soon(|| !downloads.has("j")));
+    }
+}
+
+#[cfg(test)]
+mod reserved {
+    use super::*;
+
+    fn nothing(_: &str) -> Line {
+        Line::Quiet
+    }
+
+    fn unstartable() -> Run {
+        Run {
+            program: std::env::temp_dir().join("no-such-gogdl"),
+            args: Vec::new(),
+            env: Vec::new(),
+            parse: nothing,
+            finish: Box::new(|| Ok(())),
+        }
+    }
+
+    #[test]
+    fn a_job_that_cannot_start_leaves_no_reserve_and_the_game_can_install_again() {
+        let downloads = Downloads::new("test");
+        downloads.reserve("g").unwrap();
+        assert!(downloads.has("g"));
+        let why = downloads.start_reserved("g", unstartable()).unwrap_err();
+        assert!(why.contains("could not be started"), "{why}");
+        assert!(!downloads.has("g"));
+        downloads.reserve("g").unwrap();
+        assert!(downloads.has("g"));
+    }
+
+    #[test]
+    fn a_cancel_while_reserved_is_cleaned_when_the_job_would_have_started() {
+        let downloads = Downloads::new("test");
+        downloads.reserve("g").unwrap();
+        let (tell, cleaned) = std::sync::mpsc::channel();
+        downloads.cancel("g", Box::new(move || tell.send(()).unwrap())).unwrap();
+        assert!(cleaned.try_recv().is_err(), "the install thread has not got there yet");
+        let why = downloads.start_reserved("g", unstartable()).unwrap_err();
+        assert_eq!(why, "it was cancelled before it started");
+        cleaned.try_recv().unwrap();
+        assert!(!downloads.has("g"));
+    }
+
+    #[test]
+    fn release_drops_a_reserve_and_runs_a_queued_cancels_cleanup() {
+        let downloads = Downloads::new("test");
+        downloads.reserve("g").unwrap();
+        downloads.release("g");
+        assert!(!downloads.has("g"));
+
+        downloads.reserve("h").unwrap();
+        let (tell, cleaned) = std::sync::mpsc::channel();
+        downloads.cancel("h", Box::new(move || tell.send(()).unwrap())).unwrap();
+        assert!(cleaned.try_recv().is_err(), "the install thread has not got there yet");
+        downloads.release("h");
+        cleaned.try_recv().unwrap();
+        assert!(!downloads.has("h"));
     }
 }
