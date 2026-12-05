@@ -1,4 +1,4 @@
-//! The Dashboard's core: every screen and what is open, with no window and nothing of Windows in it. The executable
+﻿//! The Dashboard's core: every screen and what is open, with no window and nothing of Windows in it. The executable
 //! feeds it the pad's presses and what the shell saw happen (a game started, it ended), draws it each frame, and
 //! carries out the effects it asks for. Tests do the same with no window at all.
 //!
@@ -51,7 +51,7 @@ macro_rules! around_of {
     ($s:expr) => {
         pages::Around {
             library: &$s.library,
-            playing: $s.playing,
+            playing: $s.playing_place(),
             options: $s.options,
             now: $s.now,
             now_playing: &$s.now_playing,
@@ -306,8 +306,9 @@ pub struct Dashboard {
     backdrop: Backdrop,
     /// Whether there is an Overlay to draw on.
     has_overlay: bool,
-    /// The game being launched or running, by its place in the library.
-    playing: Option<usize>,
+    /// The game being launched or running, by what tells it apart across snapshots of the library: a game hidden
+    /// since is still the one running.
+    playing: Option<model::GameKey>,
     /// The Apps whose window is up, by their rows in the library database, as the shell last looked (#345).
     running_apps: Vec<i64>,
     /// The Toasts showing and waiting, and the notifications list.
@@ -420,6 +421,24 @@ impl Dashboard {
         &self.library
     }
 
+    /// The game running, by the key that outlives a snapshot: hidden or not.
+    fn running_game(&self) -> Option<&model::Game> {
+        let key = self.playing.as_ref()?;
+        self.library.games.iter().chain(&self.library.hidden).find(|game| game.is(key))
+    }
+
+    /// The running game's place among the games the lists show, if it is one of them.
+    fn playing_place(&self) -> Option<usize> {
+        let key = self.playing.as_ref()?;
+        self.library.games.iter().position(|game| game.is(key))
+    }
+
+    /// The running game's place in the library, hidden games after the shown ones: what the Guide lists it by.
+    fn playing_place_all(&self) -> Option<usize> {
+        let key = self.playing.as_ref()?;
+        self.library.games.iter().chain(&self.library.hidden).position(|game| game.is(key))
+    }
+
     /// A newer snapshot of the library takes the old one's place. Focus stays on the game it was on and the game
     /// being played stays the one being played, wherever the snapshot has them now.
     /// The Apps whose window is up, as the shell has looked (#345): an open Guide's list follows.
@@ -464,11 +483,19 @@ impl Dashboard {
         let on_row = matches!(self.home.focus(), home::Focus::Recent(_));
         let was = self.home.focused_game(&self.library).filter(|_| on_row);
         let focused = was.and_then(place);
-        self.playing = self.playing.and_then(place);
         if let Some(quit) = &mut self.quit {
             quit.then = quit.then.and_then(place);
         }
         self.library = library;
+        // The running game is remembered by what it is, not where it was: a game hidden since is still the one
+        // running, and only one gone from the library altogether is forgotten.
+        if self
+            .playing
+            .as_ref()
+            .is_some_and(|key| !self.library.games.iter().chain(&self.library.hidden).any(|game| game.is(key)))
+        {
+            self.playing = None;
+        }
         // A focused game that has left the Recent row leaves focus on the tile where it was, or the row's last.
         let last = self.library.recent(self.home.recent_games()).len().saturating_sub(1);
         if let Some(was) = was {
@@ -480,7 +507,7 @@ impl Dashboard {
         // A page that keeps something of the library (Settings' Groups, the row focus is on) finds it again.
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -499,7 +526,7 @@ impl Dashboard {
         self.library.helpers = helpers;
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -518,7 +545,7 @@ impl Dashboard {
         self.library.clients = clients;
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -535,7 +562,7 @@ impl Dashboard {
         self.library.art_refresh = refresh;
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -562,7 +589,7 @@ impl Dashboard {
         self.library.queue = queue;
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -587,9 +614,10 @@ impl Dashboard {
 
     fn refresh_guide(&mut self) {
         if self.guide.is_open() {
+            let (had_dialog, panel) = (self.guide.dialog().is_some(), self.guide.panel_shown());
             let around = Around {
                 library: &self.library,
-                playing: self.playing,
+                playing: self.playing_place_all(),
                 discord: self.status.discord,
                 audio: &self.audio,
                 notifications: self.toasts.notifications(),
@@ -597,6 +625,10 @@ impl Dashboard {
                 running_apps: &self.running_apps,
             };
             self.guide.refresh(around);
+            // A prompt on its own was the whole Guide: with it gone, so is the Guide, as a game ending leaves it.
+            if had_dialog && !panel && self.guide.dialog().is_none() {
+                self.close_guide();
+            }
         }
     }
 
@@ -925,7 +957,7 @@ impl Dashboard {
     fn guide_around(&self) -> Around<'_> {
         Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place_all(),
             discord: self.status.discord,
             audio: &self.audio,
             notifications: self.toasts.notifications(),
@@ -1008,7 +1040,7 @@ impl Dashboard {
     fn around(&self) -> pages::Around<'_> {
         pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -1062,7 +1094,7 @@ impl Dashboard {
         }
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -1243,7 +1275,7 @@ impl Dashboard {
     fn tick_page(&mut self) {
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -1281,8 +1313,7 @@ impl Dashboard {
     /// The game has not closed by itself in time: "Force quit {X}?", over the Guide, which opens for it if it is
     /// closed; with the Guide setting off, over the dim alone.
     fn offer_force_quit(&mut self) {
-        let Some(name) = self.playing.and_then(|game| self.library.games.get(game)).map(|game| game.name.clone())
-        else {
+        let Some(name) = self.running_game().map(|game| game.name.clone()) else {
             self.quit = None;
             return;
         };
@@ -1322,21 +1353,22 @@ impl Dashboard {
     /// (docs/spec/guide.md, 6.4), over the Guide, which opens for it. On the running game itself, back to it. Two
     /// games are never started at once: while one is quitting or starting, nothing.
     fn play(&mut self, game: usize) {
-        if self.playing == Some(game) {
+        let chosen = self.library.games.get(game).map(|game| game.key());
+        if chosen.is_some() && self.playing.as_ref() == chosen.as_ref() {
             self.show_game();
             return;
         }
         if self.quit.is_some() || self.launch.up() {
             return;
         }
-        let Some(running) = self.playing else {
+        let Some(running) = self.running_game().map(|game| game.name.clone()) else {
             self.effects.push(Effect::Launch(game));
             return;
         };
-        let name = |game: usize| self.library.games.get(game).map_or("the game", |game| game.name.as_str()).to_string();
-        let (running, name) = (name(running), name(game));
+        let Some(chosen) = chosen else { return };
+        let name = self.library.games.get(game).map_or("the game", |game| game.name.as_str()).to_string();
         if self.open_guide_for_a_prompt() {
-            self.guide.ask_quit_and_start(&running, game, &name);
+            self.guide.ask_quit_and_start(&running, &chosen, &name);
         }
     }
 
@@ -1453,7 +1485,7 @@ impl Dashboard {
     fn page_asks(&mut self, action: PageAction) {
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -1516,7 +1548,7 @@ impl Dashboard {
                 self.pages.close();
                 let around = pages::Around {
                     library: &self.library,
-                    playing: self.playing,
+                    playing: self.playing_place(),
                     options: self.options,
                     now: self.now,
                     now_playing: &self.now_playing,
@@ -1552,7 +1584,7 @@ impl Dashboard {
         }
         self.guide.open_power(Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place_all(),
             discord: self.status.discord,
             audio: &self.audio,
             notifications: self.toasts.notifications(),
@@ -1567,7 +1599,7 @@ impl Dashboard {
         if self.guide.is_open() {
             let around = Around {
                 library: &self.library,
-                playing: self.playing,
+                playing: self.playing_place_all(),
                 discord: self.status.discord,
                 audio: &self.audio,
                 notifications: self.toasts.notifications(),
@@ -1622,7 +1654,7 @@ impl Dashboard {
         if !self.pages.is_empty() {
             let around = pages::Around {
                 library: &self.library,
-                playing: self.playing,
+                playing: self.playing_place(),
                 options: self.options,
                 now: self.now,
                 now_playing: &self.now_playing,
@@ -1652,7 +1684,7 @@ impl Dashboard {
                     open,
                     pages::Around {
                         library: &self.library,
-                        playing: self.playing,
+                        playing: self.playing_place(),
                         options: self.options,
                         now: self.now,
                         now_playing: &self.now_playing,
@@ -1682,7 +1714,7 @@ impl Dashboard {
             open,
             pages::Around {
                 library: &self.library,
-                playing: self.playing,
+                playing: self.playing_place(),
                 options: self.options,
                 now: self.now,
                 now_playing: &self.now_playing,
@@ -1713,7 +1745,7 @@ impl Dashboard {
     pub fn ask_agreement(&mut self, entry: agreement::Entry) {
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,
@@ -2023,7 +2055,7 @@ impl Dashboard {
         self.pages.close_dialog();
         let around = Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place_all(),
             discord: self.status.discord,
             audio: &self.audio,
             notifications: self.toasts.notifications(),
@@ -2075,7 +2107,7 @@ impl Dashboard {
                 }
                 let around = Around {
                     library: &self.library,
-                    playing: self.playing,
+                    playing: self.playing_place_all(),
                     discord: self.status.discord,
                     audio: &self.audio,
                     notifications: self.toasts.notifications(),
@@ -2092,7 +2124,7 @@ impl Dashboard {
             ToastKind::Greeting | ToastKind::Achievement | ToastKind::RareAchievement => {
                 let around = Around {
                     library: &self.library,
-                    playing: self.playing,
+                    playing: self.playing_place_all(),
                     discord: self.status.discord,
                     audio: &self.audio,
                     notifications: self.toasts.notifications(),
@@ -2397,16 +2429,20 @@ impl Dashboard {
 
     /// The game whose backdrop covers Home's window now.
     fn backdrop_game(&self) -> Option<&model::Game> {
-        self.playing.filter(|_| self.home_covered()).and_then(|game| self.library.games.get(game))
+        if !self.home_covered() {
+            return None;
+        }
+        self.running_game()
     }
 
     /// The shell has asked the store for the game: its Launch screen comes up.
     pub fn launch_started(&mut self, game: usize) {
         if let Some(found) = self.library.games.get(game) {
+            let key = found.key();
             if self.has_overlay {
                 self.launch.show(found);
             }
-            self.playing = Some(game);
+            self.playing = Some(key);
             (self.in_front, self.quit, self.close_in) = (false, None, None);
             self.refresh_guide();
         }
@@ -2426,8 +2462,10 @@ impl Dashboard {
     pub fn game_ended(&mut self) {
         // A page that was up goes with it.
         self.close_pages();
-        if let Some(game) = self.playing.take() {
-            self.home.focus_recent(game, &self.library);
+        if let Some(key) = self.playing.take() {
+            if let Some(game) = self.library.games.iter().position(|game| game.is(&key)) {
+                self.home.focus_recent(game, &self.library);
+            }
         }
         self.launch.hide();
         // What showed where the game was, its backdrop, fades to Home (docs/spec/launch-screen.md).
@@ -2459,7 +2497,7 @@ impl Dashboard {
     }
 
     pub fn playing(&self) -> Option<usize> {
-        self.playing
+        self.playing_place()
     }
 
     /// What the clock reads.
@@ -2472,7 +2510,7 @@ impl Dashboard {
         let clock = self.clock();
         let around = Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place_all(),
             discord: self.status.discord,
             audio: &self.audio,
             notifications: self.toasts.notifications(),
@@ -2546,7 +2584,7 @@ impl Dashboard {
         }
         let around = pages::Around {
             library: &self.library,
-            playing: self.playing,
+            playing: self.playing_place(),
             options: self.options,
             now: self.now,
             now_playing: &self.now_playing,

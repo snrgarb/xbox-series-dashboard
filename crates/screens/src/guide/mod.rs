@@ -23,7 +23,7 @@ mod when;
 
 use model::discord::{Discord, REMOVE_SHORTCUT};
 use model::discord_dms::{Direct, DirectAsk, DirectState, Id, REACTIONS};
-use model::{Audio, Flow, Library, MediaCommand, PowerCommand};
+use model::{Audio, Flow, GameKey, Library, MediaCommand, PowerCommand};
 use ui::{Button, Color, Ease, Gradient, Press, Rect, TextStyle, Ui};
 
 pub use self::direct::{All, Back, Chat, Dms, Draft, Place, View};
@@ -135,13 +135,13 @@ pub enum PowerChoice {
 }
 
 /// What a row of one of the Guide's menus stands for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuChoice {
     QuitGame,
-    /// A running App's Quit, with its place in the library's Apps.
-    QuitApp(usize),
-    /// "Quit and start", with the game to start.
-    QuitAndStart(usize),
+    /// A running App's Quit, by its id in the library database: it follows the App across snapshots.
+    QuitApp(i64),
+    /// "Quit and start", by the game to start: it follows the game across snapshots.
+    QuitAndStart(GameKey),
     ForceQuit,
     /// A prompt's "Cancel": as B.
     Cancel,
@@ -171,6 +171,22 @@ enum Dialog {
     Menu(MenuPanel<MenuChoice>),
 }
 
+/// What a menu or a prompt up over the Guide is about, so that an update closes it only when what it is about has
+/// gone. Recorded where it opens; never inferred from what happens to be running on a refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MenuFor {
+    /// The running game: the Quit menu, "Quit X and start Y?", "Force quit X?".
+    RunningGame,
+    /// A running App, by its id in the library database.
+    App(i64),
+    /// A prompt that is about nothing around it, as a Captcha or a refusal: it stays until answered.
+    Prompt,
+    /// A Shortcut's menu (`Guide::shortcut_menu` names the Shortcut).
+    Shortcut,
+    /// A Direct Messages menu, a message's menu or Add Reaction (`Guide::direct_menu` says which).
+    Direct,
+}
+
 /// Which dialog is up over the Guide and where focus is in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogFocus {
@@ -197,7 +213,8 @@ fn power() -> WideDialog<PowerChoice> {
 #[derive(Clone, Copy)]
 pub struct Around<'a> {
     pub library: &'a Library,
-    /// The game running, by its place in the library.
+    /// The game running, by its place in the library: hidden games come after the shown ones, so a game hidden
+    /// since is still here.
     pub playing: Option<usize>,
     /// Whether the Discord tab is there.
     pub discord: bool,
@@ -250,6 +267,8 @@ pub struct Guide {
     listed_discord: Discord,
     /// The channel of the Shortcut whose menu is up: the menu stays while that Shortcut does.
     shortcut_menu: Option<String>,
+    /// What the menu or prompt up over the Guide is about, if one is.
+    menu_for: Option<MenuFor>,
     /// Direct Messages: what the session said, the views over the panel, drafts and messages going out.
     dms: Dms,
     /// What Direct Messages was when the lists were last made.
@@ -285,6 +304,7 @@ impl Default for Guide {
             discord: Discord::default(),
             listed_discord: Discord::default(),
             shortcut_menu: None,
+            menu_for: None,
             dms: Dms::default(),
             listed_direct: Direct::default(),
             direct_menu: None,
@@ -306,6 +326,8 @@ impl Guide {
         self.open = true;
         self.panel = true;
         self.dialog = None;
+        self.shortcut_menu = None;
+        self.menu_for = None;
         self.flyout = None;
         self.direct_menu = None;
         self.dms.close_all();
@@ -331,11 +353,16 @@ impl Guide {
             self.asked += 1;
         }
         self.dialog = Some(Dialog::Power(power()));
+        self.menu_for = None;
+        self.shortcut_menu = None;
+        self.direct_menu = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.dialog = None;
+        self.shortcut_menu = None;
+        self.menu_for = None;
         self.flyout = None;
         self.direct_menu = None;
         self.writing = false;
@@ -414,12 +441,13 @@ impl Guide {
     }
 
     /// Asks "Quit {running} and start {name}?" (docs/spec/guide.md, 6.4): A on a game while another runs.
-    pub fn ask_quit_and_start(&mut self, running: &str, game: usize, name: &str) {
+    pub fn ask_quit_and_start(&mut self, running: &str, game: &GameKey, name: &str) {
         let rows = vec![
-            Row::new(menu_panel::icon::PLAY, "Quit and start", MenuChoice::QuitAndStart(game)),
+            Row::new(menu_panel::icon::PLAY, "Quit and start", MenuChoice::QuitAndStart(game.clone())),
             Row::new(menu_panel::icon::CANCEL, "Cancel", MenuChoice::Cancel),
         ];
         self.ask(MenuPanel::prompt(&format!("Quit {running} and start {name}?"), None, rows));
+        self.menu_for = Some(MenuFor::RunningGame);
     }
 
     /// Asks "Force quit {name}?": the game was asked to close and has not.
@@ -430,12 +458,14 @@ impl Guide {
         ];
         let message = "It hasn't closed. Anything unsaved will be lost.";
         self.ask(MenuPanel::prompt(&format!("Force quit {name}?"), Some(message), rows));
+        self.menu_for = Some(MenuFor::RunningGame);
     }
 
     /// Puts a menu or a prompt up, in place of whatever dialog was. A Flyout that was open closes under it.
     fn ask(&mut self, menu: MenuPanel<MenuChoice>) {
         self.flyout = None;
         self.shortcut_menu = None;
+        self.menu_for = None;
         self.direct_menu = None;
         self.dialog = Some(Dialog::Menu(menu));
         self.asked += 1;
@@ -512,11 +542,6 @@ impl Guide {
     /// follow it as `refresh` makes the lists again; the Dashboard calls that.
     pub fn set_direct(&mut self, direct: &Direct) {
         self.dms.set(direct);
-        // What a menu is about may be gone.
-        if self.dialog.is_some() && !self.direct_menu_alive() {
-            self.dialog = None;
-            self.direct_menu = None;
-        }
     }
 
     /// Direct Messages as last said.
@@ -594,6 +619,7 @@ impl Guide {
     fn ask_ok(&mut self, title: &str, message: &str) {
         let rows = vec![Row::new(menu_panel::icon::CANCEL, "OK", MenuChoice::Cancel)];
         self.ask(MenuPanel::prompt(title, Some(message), rows));
+        self.menu_for = Some(MenuFor::Prompt);
     }
 
     /// Whether what the open Direct Messages menu is about is still there.
@@ -680,20 +706,24 @@ impl Guide {
         }
 
         self.remember_row();
-        // A menu or a prompt is about the running game: when that has stopped it goes, in silence; a Shortcut's,
-        // when the Shortcut has. Power is about the PC, and stays.
-        let gone = match &self.shortcut_menu {
-            Some(id) => self.tab != Tab::Discord || !self.discord.shortcuts.iter().any(|s| s.id == *id),
-            None => around.playing.is_none(),
-        };
-        if self.direct_menu.is_some() {
-            if !self.direct_menu_alive() {
-                self.dialog = None;
-                self.direct_menu = None;
+        // A menu or a prompt goes when what it is about has: the running game once it has stopped, an App once its
+        // window is down, a Shortcut once it is gone, a Direct Messages menu once its message is. A prompt that is
+        // about nothing around it stays until it is answered. Power is about the PC, and stays.
+        let gone = match &self.menu_for {
+            Some(MenuFor::RunningGame) => around.playing.is_none(),
+            Some(MenuFor::App(id)) => !around.running_apps.contains(id),
+            Some(MenuFor::Shortcut) => {
+                self.tab != Tab::Discord
+                    || self.shortcut_menu.as_ref().is_none_or(|id| !self.discord.shortcuts.iter().any(|s| s.id == *id))
             }
-        } else if matches!(self.dialog, Some(Dialog::Menu(_))) && gone {
+            Some(MenuFor::Direct) => !self.direct_menu_alive(),
+            Some(MenuFor::Prompt) | None => false,
+        };
+        if gone && matches!(self.dialog, Some(Dialog::Menu(_))) {
             self.dialog = None;
             self.shortcut_menu = None;
+            self.menu_for = None;
+            self.direct_menu = None;
         }
         // An open Flyout follows what it shows: the notifications, the devices, Discord's servers; the Discord
         // Flyout closes as Discord closes it, or with its tab.
@@ -714,7 +744,7 @@ impl Guide {
             return None;
         }
         if self.dialog.is_some() {
-            return if press.button == Button::Guide { Some(GuideAction::Close) } else { self.answer(press) };
+            return if press.button == Button::Guide { Some(GuideAction::Close) } else { self.answer(press, around) };
         }
         // All Direct Messages or a conversation takes the pad: B goes back to where it was opened from.
         if self.dms.view.is_some() {
@@ -813,14 +843,19 @@ impl Guide {
                     let rows = vec![Row::new(crate::theme::glyph::DELETE, REMOVE_SHORTCUT, MenuChoice::RemoveShortcut)];
                     self.ask(MenuPanel::menu(&self.entries[at].title, rows));
                     self.shortcut_menu = self.discord.shortcuts.get(shortcut).map(|s| s.id.clone());
+                    self.menu_for = Some(MenuFor::Shortcut);
                 } else if let Kind::RunningApp(app) = self.entries[at].kind {
                     // A running App's menu: its name, and Quit (#345).
-                    let rows = vec![Row::new(menu_panel::icon::QUIT, "Quit", MenuChoice::QuitApp(app))];
-                    self.ask(MenuPanel::menu(&self.entries[at].title, rows));
+                    if let Some(id) = around.library.apps.get(app).map(|app| app.id) {
+                        let rows = vec![Row::new(menu_panel::icon::QUIT, "Quit", MenuChoice::QuitApp(id))];
+                        self.ask(MenuPanel::menu(&self.entries[at].title, rows));
+                        self.menu_for = Some(MenuFor::App(id));
+                    }
                 } else {
                     // The running game's menu: its name, and Quit.
                     let rows = vec![Row::new(menu_panel::icon::QUIT, "Quit", MenuChoice::QuitGame)];
                     self.ask(MenuPanel::menu(&self.entries[at].title, rows));
+                    self.menu_for = Some(MenuFor::RunningGame);
                 }
             }
             (Button::B | Button::Guide, _) => return Some(GuideAction::Close),
@@ -833,7 +868,7 @@ impl Guide {
     /// A press while a dialog is up. Choosing an option closes the dialog and is the Dashboard's to carry out.
     /// B, and Close in Power, close it onto the Guide where it was, or close the Guide with it when there is no
     /// panel to go back to.
-    fn answer(&mut self, press: Press) -> Option<GuideAction> {
+    fn answer(&mut self, press: Press, around: Around) -> Option<GuideAction> {
         if self.direct_menu.is_some() {
             return self.answer_direct(press);
         }
@@ -845,8 +880,13 @@ impl Guide {
             },
             Dialog::Menu(menu) => match menu.press(press) {
                 Answer::Chose(MenuChoice::QuitGame) => Some(GuideAction::QuitGame),
-                Answer::Chose(MenuChoice::QuitApp(app)) => Some(GuideAction::QuitApp(app)),
-                Answer::Chose(MenuChoice::QuitAndStart(game)) => Some(GuideAction::QuitAndStart(game)),
+                // Found again in the library as it is now: a snapshot may have moved them, or taken them away.
+                Answer::Chose(MenuChoice::QuitApp(id)) => {
+                    around.library.apps.iter().position(|app| app.id == id).map(GuideAction::QuitApp)
+                }
+                Answer::Chose(MenuChoice::QuitAndStart(key)) => {
+                    around.library.games.iter().position(|game| game.is(&key)).map(GuideAction::QuitAndStart)
+                }
                 Answer::Chose(MenuChoice::ForceQuit) => Some(GuideAction::ForceQuit),
                 Answer::Chose(MenuChoice::RemoveShortcut) => {
                     let id = self.shortcut_menu.as_deref();
@@ -860,6 +900,7 @@ impl Guide {
         };
         self.dialog = None;
         self.shortcut_menu = None;
+        self.menu_for = None;
         action
     }
 
@@ -1065,6 +1106,7 @@ impl Guide {
         };
         self.ask(menu);
         self.direct_menu = Some(target);
+        self.menu_for = Some(MenuFor::Direct);
     }
 
     /// A press while a Direct Messages menu is up. Add Reaction takes the message's menu's place, and B on it goes
@@ -1081,6 +1123,7 @@ impl Guide {
         let done = |me: &mut Self| {
             me.dialog = None;
             me.direct_menu = None;
+            me.menu_for = None;
         };
         let Some(row) = row else {
             // Cancel or B: Add Reaction goes back to the message's menu; the others close.

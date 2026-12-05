@@ -551,3 +551,118 @@ fn menu_on_a_running_apps_entry_offers_quit_which_asks_it_to_close_and_leaves_th
     press(&mut guide, &[Guide, Down, Down, Menu]);
     assert_eq!(guide.guide().dialog(), None);
 }
+
+#[test]
+fn an_apps_quit_menu_survives_an_unrelated_update_and_leaves_when_the_app_ends() {
+    let mut guide = with_an_app();
+    guide.set_running_apps(vec![77]);
+    press(&mut guide, &[Guide, Down, Down, Menu]);
+    assert_eq!(guide.guide().dialog(), Some(DialogFocus::Menu { prompt: false, row: 0 }));
+    // The library and the Status area changing are about neither the App nor its menu.
+    guide.set_library(guide.library().clone());
+    guide.set_status(screens::guide::Status { notifications: 2, ..Default::default() });
+    assert_eq!(guide.guide().dialog(), Some(DialogFocus::Menu { prompt: false, row: 0 }));
+    // Its window goes: the menu goes with it, in silence.
+    guide.set_running_apps(Vec::new());
+    assert_eq!(guide.guide().dialog(), None);
+    assert!(guide.guide_open());
+    assert_eq!(guide.take_effects(), []);
+}
+
+#[test]
+fn an_apps_quit_acts_on_the_app_it_was_opened_for_after_the_library_moves_it() {
+    let mut library = screens::fake_library();
+    let newest = library.games.iter().map(|game| game.last_played).max().unwrap_or(0);
+    library.apps = vec![
+        model::App {
+            id: 77,
+            name: "Notes".into(),
+            kind: model::AppKind::Program,
+            target: r"C:\Apps\notes.exe".into(),
+            icon: None,
+            last_opened: newest + 2,
+        },
+        model::App {
+            id: 88,
+            name: "Paints".into(),
+            kind: model::AppKind::Program,
+            target: r"C:\Apps\paints.exe".into(),
+            icon: None,
+            last_opened: newest + 1,
+        },
+    ];
+    let mut guide = Dashboard::new(library);
+    guide.set_running_apps(vec![77, 88]);
+    press(&mut guide, &[Guide, Down, Down]);
+    assert_eq!(guide.guide().entries()[2].kind, Kind::RunningApp(0), "Notes first");
+    press(&mut guide, &[Menu]);
+    // A newer library has Paints first: the menu is still about Notes, and Quit still asks for it.
+    let mut next = guide.library().clone();
+    next.apps.swap(0, 1);
+    guide.set_library(next);
+    assert_eq!(guide.guide().dialog(), Some(DialogFocus::Menu { prompt: false, row: 0 }));
+    assert_eq!(press(&mut guide, &[A]).last(), Some(&Effect::QuitApp(77)));
+}
+
+#[test]
+fn quit_and_start_acts_on_the_game_it_was_asked_about_after_the_library_moves_it() {
+    let mut guide = on_a_recent_game();
+    press(&mut guide, &[A]);
+    // A newer library: Halyard Point, the question's game, is the third now.
+    let mut next = screens::fake_library();
+    let halo = next.games.remove(0);
+    next.games.insert(2, halo);
+    guide.set_library(next);
+    assert!(guide.guide().dialog().is_some(), "the question is about the game, not its place");
+    assert_eq!(press(&mut guide, &[A]), [PROMPT_CLOSE, Effect::QuitGame]);
+    guide.game_ended();
+    assert_eq!(guide.take_effects(), [CLOSED, Effect::Launch(2)]);
+}
+
+#[test]
+fn quit_and_start_that_has_left_the_library_closes_its_question_and_starts_nothing() {
+    let mut guide = on_a_recent_game();
+    press(&mut guide, &[A]);
+    let mut next = screens::fake_library();
+    next.games.retain(|game| game.name != "Halyard Point");
+    guide.set_library(next);
+    assert!(guide.guide().dialog().is_some(), "the question stays until it is answered");
+    assert!(!press(&mut guide, &[A]).contains(&Effect::QuitGame));
+    assert!(guide.guide().dialog().is_none() && !guide.quitting());
+    assert!(guide.guide_open());
+}
+
+#[test]
+fn a_hidden_running_game_is_still_running_in_the_guide_and_still_ends() {
+    let mut guide = in_game();
+    // Seal of Thorns is hidden: it leaves the shown games for the hidden ones, but it is still the game running.
+    let mut library = screens::fake_library();
+    let hidden = library.games.remove(RUNNING);
+    library.hidden.push(hidden);
+    guide.set_library(library);
+    press(&mut guide, &[Guide, Down, Down]);
+    assert_eq!(guide.guide().entries()[2].kind, Kind::Running(13), "the shown games, then the hidden ones");
+    assert!(guide.guide_over_game());
+    press(&mut guide, &[Menu]);
+    assert_eq!(guide.guide().dialog_title(), Some("Seal of Thorns"));
+    assert_eq!(press(&mut guide, &[A]), [SELECT, Effect::QuitGame]);
+    // It ends: the Guide stays open, without it.
+    guide.game_ended();
+    assert!(guide.guide_open() && !guide.quitting());
+    assert!(!guide.guide().entries().iter().any(|entry| matches!(entry.kind, Kind::Running(_))));
+}
+
+#[test]
+fn without_a_panel_the_guide_closes_when_its_prompt_goes_with_the_library() {
+    let mut guide = quitting();
+    press(&mut guide, &[B]);
+    guide.set_guide_enabled(false);
+    assert_eq!(after(&mut guide, QUIT_TIMEOUT), [PROMPT_OPEN]);
+    assert!(guide.guide_open() && !guide.guide().panel_shown());
+    // The library no longer has the game the prompt is about: the prompt goes, and the Guide with it.
+    let mut next = screens::fake_library();
+    next.games.retain(|game| game.name != "Seal of Thorns");
+    guide.set_library(next);
+    assert_eq!(guide.take_effects(), [CLOSED]);
+    assert!(!guide.guide_open());
+}

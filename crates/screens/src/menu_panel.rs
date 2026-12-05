@@ -125,7 +125,7 @@ impl<T> Row<T> {
 }
 
 /// What a press did to a dialog.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Answer<T> {
     /// Nothing: a button it has no use for, or a direction with nowhere to go.
     Nothing,
@@ -146,7 +146,7 @@ pub struct MenuPanel<T> {
     focus: usize,
 }
 
-impl<T: Copy> MenuPanel<T> {
+impl<T: Clone> MenuPanel<T> {
     /// A menu: its title on one line, cut short with an ellipsis. Focus starts on the first row.
     pub fn menu(title: &str, rows: Vec<Row<T>>) -> Self {
         Self { title: title.into(), message: None, prompt: false, rows, focus: 0 }
@@ -204,7 +204,7 @@ impl<T: Copy> MenuPanel<T> {
             Button::Up => self.focus.saturating_sub(1),
             Button::Down => (self.focus + 1).min(last),
             Button::A if !press.repeat => {
-                return self.rows.get(self.focus).map_or(Answer::Nothing, |row| Answer::Chose(row.value))
+                return self.rows.get(self.focus).map_or(Answer::Nothing, |row| Answer::Chose(row.value.clone()))
             }
             Button::B if !press.repeat => return Answer::Declined,
             _ => return Answer::Nothing,
