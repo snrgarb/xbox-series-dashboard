@@ -48,19 +48,6 @@ struct Row {
     first: usize,
 }
 
-/// What the rows were last worked out from: the text, and which library (a new snapshot is a new list of games).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Seen {
-    text: String,
-    library: (usize, usize, usize),
-}
-
-impl Seen {
-    fn of(library: &Library, text: String) -> Self {
-        Self { text, library: (library.games.as_ptr() as usize, library.games.len(), library.hidden.len()) }
-    }
-}
-
 /// Search opens empty every time, whatever opened it (docs/spec/search.md, 4.1): nothing typed, Shift on, the
 /// letters, the keyboard up with focus on Q, Recently added under the box. Where B goes is the stack's business: to
 /// the page under it, or to Home.
@@ -70,7 +57,9 @@ pub struct Search {
     up: bool,
     focus: Focus,
     rows: Vec<Row>,
-    seen: Option<Seen>,
+    /// The text the rows were last worked out from; `None` until they first are, or once the library has changed
+    /// under them (`library_changed`).
+    seen: Option<String>,
     /// Counts the rows' replacements: a row that is new starts at its first tile, with no slide left over.
     generation: u64,
     /// How far the results are scrolled up, to keep the focused tile in view.
@@ -97,13 +86,14 @@ impl Search {
     /// again: after typing, on the keys if the keyboard is up, else the first tile, else the box; after the library
     /// changed (a game hub was up over the page), on the same game if a row still holds it (5.3).
     fn follow(&mut self, library: &Library) {
-        let seen = Seen::of(library, self.board.text());
-        if self.seen.as_ref() == Some(&seen) {
+        let text = self.board.text();
+        if self.seen.as_ref() == Some(&text) {
             return;
         }
-        let typed = self.seen.as_ref().is_none_or(|was| was.text != seen.text);
-        let rows = find::rows(library, &seen.text);
-        self.seen = Some(seen);
+        // `None` from `library_changed` is the library, not the text, having changed: focus follows the same game.
+        let typed = self.seen.as_ref().is_some_and(|was| *was != text);
+        let rows = find::rows(library, &text);
+        self.seen = Some(text);
         let id = |&at: &usize| library.games[at].key();
         let same = rows.len() == self.rows.len()
             && rows.iter().zip(&self.rows).all(|((kind, games), row)| {
@@ -324,6 +314,11 @@ impl Page for Search {
     /// over the page (its Game hub), so the focus log says where focus is as soon as the page is back.
     fn tick(&mut self, around: Around) {
         self.follow(around.library);
+    }
+
+    /// A newer snapshot: the rows are made again next time they are asked for, even if the text has not changed.
+    fn library_changed(&mut self, _around: Around) {
+        self.seen = None;
     }
 
     /// A physical keyboard's text goes in whether the keyboard is up or away.
