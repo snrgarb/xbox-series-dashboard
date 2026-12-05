@@ -151,11 +151,63 @@ fn pending_file(home: &Path, id: &str) -> PathBuf {
     home.join("pending").join(format!("{id}.json"))
 }
 
+/// The folder gogdl names under `base`, where `name` is one normal path component and no more: a folder it makes
+/// there, never something else reached through `..`, an absolute path, a drive or a separator. None for anything else.
+fn safe_folder(base: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', '\0', ':']) {
+        return None;
+    }
+    let mut components = Path::new(name).components();
+    let Some(std::path::Component::Normal(part)) = components.next() else { return None };
+    if components.next().is_some() {
+        return None;
+    }
+    let dir = base.join(part);
+    dir.parent().is_some_and(|parent| source_kit::same_folder(parent, base)).then_some(dir)
+}
+
+/// The folder gogdl makes under its `--path`: the build's `folder_name`, as `info` says it (`dl/managers/v2.py`
+/// 290). None where `info` gave none, so a Cancel before `goggame-<id>.info` would delete nothing.
+fn folder_name(info: &Value) -> Option<String> {
+    let name = info.get("folder_name")?.as_str()?.to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Records where this install went, the folder gogdl makes there and whether it was there before this install
+/// started, so a Resume after the Dashboard has started again goes there too and a Cancel deletes only a folder this
+/// install made. The folder comes from gogdl's own `info` (`folder_name`); without one the record says only `base`, and
+/// a Cancel before `goggame-<id>.info` exists deletes nothing. A retry after a failed install that left its folder
+/// behind finds it there and records `existed: true`, so a Cancel of the retry deletes nothing and the leftover stays.
+fn remember(home: &Path, id: &str, base: &Path, folder: Option<&str>) -> std::io::Result<()> {
+    let existed = folder.and_then(|name| safe_folder(base, name)).is_some_and(|dir| dir.is_dir());
+    let record = match folder {
+        Some(folder) => json!({ "base": base.display().to_string(), "folder": folder, "existed": existed }),
+        None => json!({ "base": base.display().to_string() }),
+    };
+    write_json(&pending_file(home, id), &record)
+}
+
 /// GOG's route through gogdl: where it is and what it has under way.
 #[derive(Debug, Clone)]
 pub struct Gogdl {
     pub route: HelperRoute,
     downloads: Downloads,
+}
+
+/// Removes the game's reserved place in the Queue unless its job was started: an install thread that ends first,
+/// with an error or a panic, drops this, so no reserve outlives the thread that was going to fill it.
+struct ReleaseUnlessStarted {
+    downloads: Downloads,
+    id: String,
+    started: bool,
+}
+
+impl Drop for ReleaseUnlessStarted {
+    fn drop(&mut self) {
+        if !self.started {
+            self.downloads.release(&self.id);
+        }
+    }
 }
 
 impl Gogdl {
@@ -214,6 +266,9 @@ impl Gogdl {
 
     /// Downloads the game into `folder` (gogdl makes the game's own folder in it), its progress followed, then its
     /// set-up step. Unsupported where gogdl cannot be asked: Galaxy is, as before.
+    ///
+    /// gogdl's `info` is a network call, so it, the pending record it fills in and the download all start on a thread
+    /// of their own: this returns at once and nothing on a UI thread waits on gogdl. Their failures are logged.
     pub fn install(&self, id: &str, folder: Option<&Folder>) -> Result<(), Refusal> {
         let program = match self.ready() {
             Ok(program) => program,
@@ -226,17 +281,48 @@ impl Gogdl {
         if let Err(e) = fs::create_dir_all(&base) {
             return Err(Refusal::Failed(format!("{} could not be made: {e}", base.display())));
         }
-        // Where this install went, for Cancel. Its folder is found by its own `goggame-<id>.info`, never by
-        // comparing `base` with what was there before: `base` is shared with other games and Epic.
-        let pending = json!({ "base": base.display().to_string() });
-        if let Err(e) = write_json(&self.pending_file(id), &pending) {
-            return Err(Refusal::Failed(format!("{} could not be written: {e}", self.pending_file(id).display())));
+        // Its place in the Queue is held from now, so the Queue follows it while gogdl's `info` is asked.
+        if let Err(why) = self.downloads.reserve(id) {
+            return Err(Refusal::Failed(why));
         }
         eprintln!("{LOG}: {id}: installing into {}", base.display());
-        self.run_download(program, id, &base)
+        let me = self.clone();
+        let game = id.to_string();
+        std::thread::spawn(move || {
+            let mut held = ReleaseUnlessStarted { downloads: me.downloads.clone(), id: game.clone(), started: false };
+            // Where this install went and the folder gogdl makes there, for Cancel. `base` is shared with other games
+            // and Epic, so the folder is never found by comparing it with what was there before: the name is the one
+            // gogdl's own `info` says (`folder_name`), and whether that folder was there when this install started.
+            let info = me.info(&game);
+            let name = info.as_ref().and_then(folder_name);
+            match (&info, &name) {
+                (None, _) => eprintln!(
+                    "{LOG}: {game}: gogdl's info failed: the folder it makes is not recorded, so Cancel deletes nothing before the game's own .info exists"
+                ),
+                (_, None) => eprintln!(
+                    "{LOG}: {game}: gogdl's info gave no folder name: Cancel deletes nothing before the game's own .info exists"
+                ),
+                _ => {}
+            }
+            if let Err(e) = remember(me.home(), &game, &base, name.as_deref()) {
+                eprintln!("{LOG}: {game}: {} could not be written: {e}", me.pending_file(&game).display());
+            }
+            match me.run_download(program, &game, &base, info, true) {
+                Ok(()) => held.started = true,
+                Err(why) => eprintln!("{LOG}: {game}: {why}"),
+            }
+        });
+        Ok(())
     }
 
-    fn run_download(&self, program: PathBuf, id: &str, base: &Path) -> Result<(), Refusal> {
+    fn run_download(
+        &self,
+        program: PathBuf,
+        id: &str,
+        base: &Path,
+        info: Option<Value>,
+        reserved: bool,
+    ) -> Result<(), Refusal> {
         let support = self.home().join("support").join(id);
         let args = vec![
             "--auth-config-path".into(),
@@ -255,15 +341,19 @@ impl Gogdl {
         ];
         let me = self.clone();
         let (game, base_dir) = (id.to_string(), base.to_path_buf());
-        let finish = move || me.finished(&game, &base_dir);
+        let finish = move || me.finished(&game, &base_dir, info);
         let run = Run { program, args, env: self.env(), parse, finish: Box::new(finish) };
-        self.downloads.start(id, run).map_err(Refusal::Failed)
+        if reserved {
+            self.downloads.start_reserved(id, run).map_err(Refusal::Failed)
+        } else {
+            self.downloads.start(id, run).map_err(Refusal::Failed)
+        }
     }
 
     /// The download ended well: its folder found, its set-up step run, and the game recorded as the Dashboard's.
-    fn finished(&self, id: &str, base: &Path) -> Result<(), String> {
+    fn finished(&self, id: &str, base: &Path, info: Option<Value>) -> Result<(), String> {
         let dir = game_folder(base, id).ok_or(format!("no folder under {} holds goggame-{id}.info", base.display()))?;
-        self.set_up(id, &dir);
+        self.set_up(id, &dir, info.as_ref());
         set_installed(self.home(), id, Some(&dir)).map_err(|e| format!("installed.json: {e}"))?;
         let _ = fs::remove_file(self.pending_file(id));
         eprintln!("{LOG}: {id}: installed in {}", dir.display());
@@ -274,7 +364,7 @@ impl Gogdl {
     /// program is started as it is; one Windows refuses without an administrator's say (error 740) is started again
     /// through PowerShell's `Start-Process -Verb RunAs`, which puts Windows' permission prompt up. A step that fails
     /// is said, and the game is installed all the same, as Heroic does.
-    fn set_up(&self, id: &str, dir: &Path) {
+    fn set_up(&self, id: &str, dir: &Path, info: Option<&Value>) {
         let manifest = self.home().join("heroic_gogdl").join("manifests").join(id);
         let Some(manifest) = read_json(&manifest) else {
             eprintln!("{LOG}: {id}: set-up: no manifest at {}, so no set-up step", manifest.display());
@@ -290,7 +380,8 @@ impl Gogdl {
         let support = self.home().join("support").join(id);
         if manifest.get("scriptInterpreter").and_then(Value::as_bool) == Some(true) {
             let Some(isi) = self.script_interpreter() else { return };
-            let info = self.info(id);
+            // `install` already asked for this; only a Resume has none to hand.
+            let info = info.cloned().or_else(|| self.info(id));
             let text = |key: &str| info.as_ref().and_then(|info| info.get(key)?.as_str()).unwrap_or("").to_string();
             for product in products {
                 let product = product.get("productId").and_then(Value::as_str).unwrap_or(id);
@@ -368,7 +459,7 @@ impl Gogdl {
         ];
         let what = format!("{id}: info");
         let (_, lines) =
-            downloads::run_to_end(LOG, &what, &program, &args, &self.env(), Duration::from_secs(120)).ok()?;
+            downloads::run_to_end(LOG, &what, &program, &args, &self.env(), Duration::from_secs(30)).ok()?;
         lines.iter().rev().find_map(|line| serde_json::from_str::<Value>(line).ok().filter(Value::is_object))
     }
 
@@ -390,7 +481,7 @@ impl Gogdl {
                     return Ok(());
                 }
                 let program = self.ready().map_err(Refusal::Failed)?;
-                self.run_download(program, id, &base)
+                self.run_download(program, id, &base, None, false)
             }
             Steer::Cancel => {
                 let (home, game) = (self.home().to_path_buf(), id.to_string());
@@ -432,9 +523,11 @@ impl Gogdl {
     }
 }
 
-/// What a cancelled download deletes: the one folder it made, found by the `goggame-<id>.info` only it holds. The
-/// pending record says where it went; without one that can be read, nothing is deleted, as what the download made is
-/// not known. Another game's folder, Epic's, or anything else in the shared folder is never looked at.
+/// What a cancelled download deletes: the one folder it made. The pending record says where it went. Where gogdl has
+/// written `goggame-<id>.info`, the folder holding it is that one (as before). Before it is written, the record's own
+/// folder is used only where it was not there when the download started and is one normal component directly under
+/// `base`. Without a readable record, or one that says neither, nothing is deleted: what the download made is not
+/// known. Another game's folder, Epic's, or anything else in the shared folder is never looked at.
 fn cancel_folder(home: &Path, id: &str) {
     let Some(record) = read_json(&pending_file(home, id)) else {
         eprintln!("{LOG}: {id}: no readable pending record: nothing deleted");
@@ -444,12 +537,35 @@ fn cancel_folder(home: &Path, id: &str) {
         eprintln!("{LOG}: {id}: the pending record has no folder: nothing deleted");
         return;
     };
-    let Some(dir) = game_folder(&base, id) else {
-        eprintln!("{LOG}: {id}: no folder under {} holds goggame-{id}.info: nothing deleted", base.display());
+    // The build's own `goggame-<id>.info` names the folder once gogdl has written it.
+    if let Some(dir) = game_folder(&base, id) {
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
+        }
+        return;
+    }
+    // Before then, only a folder the record says this download made, one normal component directly under `base`.
+    let Some(name) = record.get("folder").and_then(Value::as_str) else {
+        eprintln!(
+            "{LOG}: {id}: no folder under {} holds goggame-{id}.info and the record names none: nothing deleted",
+            base.display()
+        );
         return;
     };
-    if let Err(e) = fs::remove_dir_all(&dir) {
-        eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
+    let Some(dir) = safe_folder(&base, name) else {
+        eprintln!("{LOG}: {id}: {name:?} is not one folder under {}: nothing deleted", base.display());
+        return;
+    };
+    if record.get("existed").and_then(Value::as_bool) != Some(false) {
+        eprintln!("{LOG}: {id}: {} was there before the download: nothing deleted", dir.display());
+        return;
+    }
+    if dir.is_dir() {
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            eprintln!("{LOG}: {id}: {} could not be deleted: {e}", dir.display());
+        }
+    } else {
+        eprintln!("{LOG}: {id}: the recorded folder {} is not there: nothing deleted", dir.display());
     }
 }
 
@@ -537,6 +653,60 @@ mod tests {
         cancel_folder(home, "42");
         assert!(!mine.exists(), "the download's own folder goes");
         assert!(other.exists(), "another game's folder, there after the record, survives");
+    }
+
+    #[test]
+    fn cancel_before_the_info_file_deletes_the_folder_the_download_recorded() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let base = home.join("games");
+        let mine = base.join("Mine");
+        let other = base.join("Other");
+        fs::create_dir_all(&base).unwrap();
+        // The download began: its folder was not there, so the record says this install makes it.
+        remember(home, "42", &base, Some("Mine")).unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        // Another game's folder appears meanwhile, after the record was written.
+        fs::create_dir_all(&other).unwrap();
+
+        cancel_folder(home, "42");
+        assert!(!mine.exists(), "the download's recorded folder goes before its info file exists");
+        assert!(other.exists(), "another game's folder, there after the record, survives");
+    }
+
+    #[test]
+    fn a_folder_that_was_there_before_the_download_survives_cancel() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let base = home.join("games");
+        let mine = base.join("Mine");
+        fs::create_dir_all(&mine).unwrap();
+        // The folder was there when the download started: it is not this install's to delete.
+        remember(home, "42", &base, Some("Mine")).unwrap();
+
+        cancel_folder(home, "42");
+        assert!(mine.exists(), "a folder that was there before the download started survives");
+    }
+
+    #[test]
+    fn a_folder_name_that_is_not_one_normal_component_is_rejected() {
+        let base = Path::new("C:\\Games");
+        assert_eq!(safe_folder(base, "Pewter Isles"), Some(base.join("Pewter Isles")));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            r"..\escape",
+            "sub/dir",
+            r"sub\dir",
+            r"C:\evil",
+            "C:evil",
+            r"\\server\share",
+            "/root",
+        ] {
+            assert_eq!(safe_folder(base, bad), None, "{bad:?}");
+        }
     }
 
     #[test]

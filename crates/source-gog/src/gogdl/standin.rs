@@ -100,6 +100,9 @@ pub fn run(args: &[String]) -> i32 {
         }
         ["download", id, rest @ ..] => download(&config, id, rest),
         ["info", id, ..] => {
+            // A test makes `info` slow, as a network round trip is, to see that an install does not wait on it.
+            let delay = std::env::var("STANDIN_INFO_DELAY_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0u64);
+            std::thread::sleep(Duration::from_millis(delay));
             let info = json!({"size": {}, "dlcs": [], "buildId": BUILD_ID, "languages": ["en-US"],
                               "folder_name": title(id), "dependencies": [], "versionEtag": "", "versionName": VERSION_NAME,
                               "available_branches": [null]});
