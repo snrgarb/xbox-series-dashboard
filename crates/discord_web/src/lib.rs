@@ -345,6 +345,8 @@ pub struct Session {
     known: shortcuts::Known,
     known_loaded: bool,
     last_call: Option<String>,
+    /// The Profile whose Discord state all of the above is: a host for another starts with none of it.
+    state_profile: Option<i64>,
     asked: Asked,
     voice: Voice,
     browse: Browse,
@@ -387,6 +389,7 @@ impl Session {
             known: shortcuts::Known::default(),
             known_loaded: false,
             last_call: None,
+            state_profile: None,
             asked: Asked::Closed,
             voice: Voice::default(),
             browse: Browse::Closed,
@@ -621,8 +624,14 @@ impl Session {
         }
     }
 
+    fn known_path_for(&self, profile: i64) -> Option<PathBuf> {
+        Some(self.data.as_ref()?.join("discord-web").join(format!("known-profile-{profile}.json")))
+    }
+
+    /// The Known channels' file of the Profile whose host is up (or, with none, the Profile shown): a late word from
+    /// a host that is still ending stays with the Profile that host was started for.
     fn known_path(&self) -> Option<PathBuf> {
-        Some(self.data.as_ref()?.join("discord-web").join(format!("known-profile-{}.json", self.profile?)))
+        self.known_path_for(self.host.as_ref().map(|host| host.profile).or(self.profile)?)
     }
 
     fn save_known(&mut self) {
@@ -658,6 +667,14 @@ impl Session {
         self.last_call = None;
         self.asked = Asked::Closed;
         self.refresh_voice();
+    }
+
+    /// Forgets everything Discord's the last Profile left: the page's DMs, voice and health, its queued acts, its Known
+    /// channels and Call. None of it may reach the next Profile's host, and none of it may be written to its files.
+    fn forget_profile(&mut self) {
+        // forget_direct clears the reader, the acts queue and the events, and forget_voice resets the Known channels,
+        // `known_loaded` and the Call.
+        self.forget_direct();
     }
 
     /// Builds what the screens see of voice from what the page said and the pictures that have come.
@@ -885,8 +902,12 @@ impl Session {
         self.attempts
     }
 
+    fn folder_for(&self, profile: i64) -> Option<PathBuf> {
+        Some(folder(self.data.as_deref()?, profile))
+    }
+
     fn folder(&self) -> Option<PathBuf> {
-        Some(folder(self.data.as_deref()?, self.profile?))
+        self.folder_for(self.profile?)
     }
 
     /// Settings' switch. Off ends the host thread; the session stays kept for when it is on again. On is the user's
@@ -917,12 +938,16 @@ impl Session {
     /// the PC. Called only on a change (the switch, the Profile, the sign-in page, a host ended): never each frame.
     fn follow(&mut self, by: By) {
         let wanted = self.on.then_some(()).and(self.profile);
-        if let Some(host) = &self.host {
-            if wanted != Some(host.profile) && !self.ending {
+        // The switch off is no Profile change: its own way out forgets (and lets the queued acts be told).
+        let mismatch = self.on && self.host.as_ref().is_some_and(|host| wanted != Some(host.profile));
+        if mismatch && !self.ending {
+            if let Some(host) = &self.host {
                 self.leave_before_closing(host);
                 host.send(Command::Stop);
-                self.ending = true;
             }
+            self.ending = true;
+            // The host's Discord state belongs to the Profile it was started for: none of it may reach the next.
+            self.forget_profile();
         }
         self.web.kept = self.folder().is_some_and(|f| kept(&f));
         if !self.on {
@@ -1003,6 +1028,12 @@ impl Session {
         match self.backend.spawn(folder, self.base.clone(), receive, tell) {
             Ok(spawned) => {
                 self.host = Some(Host { commands, poke: spawned.poke, thread: Some(spawned.thread), profile });
+                // A host for another Profile than the one whose state is held starts with nothing of the last: the
+                // reader, the acts queue, the Known channels and the Call are the other Profile's.
+                if self.state_profile != Some(profile) {
+                    self.state_profile = Some(profile);
+                    self.forget_profile();
+                }
                 self.set_state(WebState::Checking);
             }
             Err(e) => {
@@ -1080,7 +1111,12 @@ impl Session {
     }
 
     fn sign_out(&mut self) {
-        let Some(folder) = self.folder() else { return };
+        // The host that is up may have been started for another Profile than the one shown now: the session folder
+        // that is removed is the one it was started with.
+        let profile = self.host.as_ref().map(|host| host.profile).or(self.profile);
+        let Some((profile, folder)) = profile.and_then(|p| self.folder_for(p).map(|folder| (p, folder))) else {
+            return;
+        };
         say(&format!("discord web: signing out: {} files in the session's folder", count(&folder)));
         match &self.host {
             Some(host) if !self.ending => {
@@ -1092,19 +1128,21 @@ impl Session {
             None => {
                 // No web view holds it: removed here and now.
                 let removed = remove(&folder, 5, std::time::Duration::from_millis(300));
-                self.signed_out(&folder, removed);
+                self.signed_out(profile, &folder, removed);
             }
         }
     }
 
-    fn signed_out(&mut self, folder: &Path, removed: Result<(), String>) {
+    /// A sign-out finished, for the Profile its host was started with (which may not be the one shown now): only that
+    /// Profile's files are touched.
+    fn signed_out(&mut self, profile: i64, folder: &Path, removed: Result<(), String>) {
         match removed {
             Ok(()) => say(&format!("discord web: signed out: nothing is left, {} is gone", folder.display())),
             Err(e) => say(&format!("discord web: signed out, but {e} in {}", folder.display())),
         }
         self.web.kept = kept(folder);
         // The Known channels' file goes with the session: nothing of it is left.
-        if let Some(path) = self.known_path() {
+        if let Some(path) = self.known_path_for(profile) {
             let _ = std::fs::remove_file(path);
         }
         self.forget_voice();
@@ -1193,12 +1231,18 @@ impl Session {
                 }
                 Report::Ended { signed_out } => {
                     // Its last word: the thread is joined before anything else may start.
-                    if let Some(thread) = self.host.take().and_then(|mut host| host.thread.take()) {
+                    let host = self.host.take();
+                    let profile = host.as_ref().map(|host| host.profile);
+                    if let Some(thread) = host.and_then(|mut host| host.thread.take()) {
                         let _ = thread.join();
                     }
                     let on_purpose = std::mem::take(&mut self.ending);
-                    if let (Some(removed), Some(folder)) = (signed_out, self.folder()) {
-                        self.signed_out(&folder, removed);
+                    // The folder and the Known channels' file were the ones its host was started with, not the
+                    // Profile shown now if that has changed while it was signing out.
+                    if let (Some(removed), Some(profile)) = (signed_out, profile) {
+                        if let Some(folder) = self.folder_for(profile) {
+                            self.signed_out(profile, &folder, removed);
+                        }
                     }
                     if on_purpose {
                         let shown = self.shown.take();
