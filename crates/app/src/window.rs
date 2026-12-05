@@ -132,6 +132,8 @@ struct App {
     home_took: Duration,
     home_done: Instant,
     state: Option<State>,
+    /// Swap-chain configures refused in a row: the first is retried on the next frame, the next is a lost device.
+    refusals: Refusals,
     proxy: EventLoopProxy<()>,
     last_frame: Instant,
     /// A frame is wanted whatever else: the first, or after a resize.
@@ -402,12 +404,84 @@ fn configure(
     let formats = surface.get_capabilities(&gpu.adapter).formats;
     config.format = formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
     config.present_mode = wgpu::PresentMode::AutoVsync;
+    configure_surface(gpu, surface, &config)?;
+    Ok(config)
+}
+
+/// Configures `surface` from `config` inside a validation error scope, so a refused swap chain comes back as a
+/// message to report rather than an uncaptured error that panics.
+fn configure_surface(
+    gpu: &gpu::Gpu,
+    surface: &wgpu::Surface<'static>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), String> {
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    surface.configure(&gpu.device, &config);
+    surface.configure(&gpu.device, config);
     match pollster::block_on(scope.pop()) {
-        None => Ok(config),
+        None => Ok(()),
         Some(error) => {
             Err(format!("{error} ({}x{}, {:?}, {:?})", config.width, config.height, config.format, config.alpha_mode))
+        }
+    }
+}
+
+/// What a swap-chain configure left to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Configured {
+    /// It went through: the frame may carry on.
+    Ok,
+    /// It was refused once: try again on the next frame.
+    Retry,
+    /// It was refused again: the device is taken as lost, not tried forever.
+    Lost,
+}
+
+/// How many swap-chain configures in a row have been refused, so the first is retried on the next frame and the
+/// next is the device-lost path.
+#[derive(Default)]
+struct Refusals(u8);
+
+impl Refusals {
+    /// Records a refusal: true when it is the first in a row, to be retried, false when it is the second.
+    fn refused(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 == 1
+    }
+
+    /// A configure went through: the next refusal starts the retry afresh.
+    fn configured(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Whether the next frame must try the configure again.
+    fn pending(&self) -> bool {
+        self.0 > 0
+    }
+}
+
+/// Reconfigures the swap chain from `config`, through the error scope, logging a refusal and counting it: the first
+/// is retried on the next frame, the second takes [`Configured::Lost`] rather than panic.
+fn reconfigure(
+    gpu: &gpu::Gpu,
+    surface: &wgpu::Surface<'static>,
+    config: &wgpu::SurfaceConfiguration,
+    refusals: &mut Refusals,
+) -> Configured {
+    match configure_surface(gpu, surface, config) {
+        Ok(()) => {
+            refusals.configured();
+            Configured::Ok
+        }
+        Err(why) => {
+            if refusals.refused() {
+                eprintln!(
+                    "window: the swap chain's reconfigure was refused: {why}; trying once more on the next frame"
+                );
+                Configured::Retry
+            } else {
+                eprintln!("window: the swap chain's reconfigure was refused again: {why}; the device is lost");
+                Configured::Lost
+            }
         }
     }
 }
@@ -528,6 +602,7 @@ pub fn run(
         home_took: Duration::ZERO,
         home_done: Instant::now(),
         state: None,
+        refusals: Refusals::default(),
         proxy: event_loop.create_proxy(),
         last_frame: Instant::now(),
         stale: true,
@@ -1867,6 +1942,13 @@ impl ApplicationHandler for App {
         if self.state.is_none() {
             return;
         }
+        // The GPU took the device away (a driver reset, TDR): the loop ends with a reason, so the next start can
+        // make it again, rather than the shell drawing into a device that is gone.
+        if self.state.as_ref().is_some_and(|state| state.gpu.lost()) {
+            eprintln!("window: the GPU device was lost; exiting so the next start can make it again");
+            event_loop.exit();
+            return;
+        }
         self.hub_open.turn();
         // Settings > System: where shell mode stands, as a thread found it. Under `shell:`, not `settings:`, which is
         // only ever an option set or saved.
@@ -2407,7 +2489,10 @@ impl App {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 state.config.width = size.width;
                 state.config.height = size.height;
-                state.surface.configure(&state.gpu.device, &state.config);
+                if reconfigure(&state.gpu, &state.surface, &state.config, &mut self.refusals) == Configured::Lost {
+                    event_loop.exit();
+                    return;
+                }
                 self.stale = true;
                 self.backdrop.again(self.dashboard.home_covered(), "Home's window resized");
             }
@@ -2429,6 +2514,14 @@ impl App {
             // Behind a game or under its Launch screen Home's window is the game's backdrop, drawn once.
             WindowEvent::RedrawRequested if self.backdrop.skip(self.dashboard.home_covered()) => {}
             WindowEvent::RedrawRequested => {
+                // A configure the last frame's resize or a lost swap chain refused is tried once more here, before
+                // the frame asks for its buffer: a second refusal is a lost device, and ends cleanly.
+                if self.refusals.pending()
+                    && reconfigure(&state.gpu, &state.surface, &state.config, &mut self.refusals) == Configured::Lost
+                {
+                    event_loop.exit();
+                    return;
+                }
                 let began = since_start();
                 let turn = Instant::now();
                 self.ledger.enter_at(Part::HomeWait, turn);
@@ -2453,11 +2546,21 @@ impl App {
                     }
                     wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                         self.last_frame = Instant::now();
-                        state.surface.configure(&state.gpu.device, &state.config);
+                        if reconfigure(&state.gpu, &state.surface, &state.config, &mut self.refusals)
+                            == Configured::Lost
+                        {
+                            event_loop.exit();
+                            return;
+                        }
                         self.stale = true;
                         return;
                     }
-                    wgpu::CurrentSurfaceTexture::Validation => panic!("surface validation error"),
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        // No scope catches this one, and wgpu's default is a panic: end cleanly instead.
+                        eprintln!("window: ERROR: the swap chain gave a validation error; the device is lost");
+                        event_loop.exit();
+                        return;
+                    }
                 };
                 // The picture is of the moment the frame had its buffer, as the Overlay's is (#99): read before the
                 // wait, the clock would put a long wait (the first frame of a stretch) into the next frame's step,
@@ -2757,5 +2860,17 @@ mod tests {
         times.frame(later + ms(4), later + ms(11), later + ms(12), true);
         assert_eq!((times.moving, times.late, times.from_rest), (2, 0, 2));
         assert_eq!((times.gap_most, times.from_rest_wait_most), (ms(8), ms(3)));
+    }
+
+    #[test]
+    fn a_refused_reconfigure_is_retried_once_and_a_second_in_a_row_is_a_lost_device() {
+        let mut refusals = Refusals::default();
+        assert!(!refusals.pending());
+        assert!(refusals.refused(), "the first refusal is tried once more on the next frame");
+        assert!(refusals.pending());
+        assert!(!refusals.refused(), "a second refusal in a row gives up, it does not loop");
+        refusals.configured();
+        assert!(!refusals.pending(), "one that went through clears the count");
+        assert!(refusals.refused(), "the next refusal starts the retry afresh");
     }
 }
