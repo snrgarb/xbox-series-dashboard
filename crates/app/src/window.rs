@@ -134,6 +134,9 @@ struct App {
     state: Option<State>,
     /// Swap-chain configures refused in a row: the first is retried on the next frame, the next is a lost device.
     refusals: Refusals,
+    /// Why the loop is ending because the device was lost, if it is: the process then exits non-zero, so the
+    /// shell's watchdog counts it a crash and starts the Dashboard again rather than "Exit to desktop".
+    lost: Option<&'static str>,
     proxy: EventLoopProxy<()>,
     last_frame: Instant,
     /// A frame is wanted whatever else: the first, or after a resize.
@@ -408,16 +411,14 @@ fn configure(
     Ok(config)
 }
 
-/// Configures `surface` from `config` inside a validation error scope, so a refused swap chain comes back as a
-/// message to report rather than an uncaptured error that panics.
+/// Configures `surface` from `config`, so a refused swap chain comes back as a message to report rather than an
+/// uncaptured error that panics, with the size and format the log needs.
 fn configure_surface(
     gpu: &gpu::Gpu,
     surface: &wgpu::Surface<'static>,
     config: &wgpu::SurfaceConfiguration,
 ) -> Result<(), String> {
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    surface.configure(&gpu.device, config);
-    match pollster::block_on(scope.pop()) {
+    match gpu::configure_surface(gpu, surface, config) {
         None => Ok(()),
         Some(error) => {
             Err(format!("{error} ({}x{}, {:?}, {:?})", config.width, config.height, config.format, config.alpha_mode))
@@ -483,6 +484,17 @@ fn reconfigure(
                 Configured::Lost
             }
         }
+    }
+}
+
+/// The code the process ends with: 0 when the loop ended because the Dashboard was asked to or a handover took
+/// over, and 1 when the device was lost. The shell's watchdog reads a non-zero code as a crash and starts the
+/// Dashboard again; code 0 past the first frame is the user's "Exit to desktop", and keeps it down.
+fn exit_code(lost: Option<&'static str>) -> i32 {
+    if lost.is_some() {
+        1
+    } else {
+        0
     }
 }
 
@@ -603,6 +615,7 @@ pub fn run(
         home_done: Instant::now(),
         state: None,
         refusals: Refusals::default(),
+        lost: None,
         proxy: event_loop.create_proxy(),
         last_frame: Instant::now(),
         stale: true,
@@ -695,6 +708,13 @@ pub fn run(
         let _ = proxy.send_event(());
     });
     event_loop.run_app(&mut app).expect("event loop");
+    // A lost device ends the loop so the next start can make it again. Exiting non-zero tells the shell's
+    // watchdog it was a crash: it starts the Dashboard again, rather than reading 0 as "Exit to desktop".
+    if let Some(reason) = app.lost {
+        let code = exit_code(app.lost);
+        eprintln!("window: {reason}; exiting {code} so the shell starts the Dashboard again");
+        std::process::exit(code);
+    }
 }
 
 impl App {
@@ -1945,6 +1965,7 @@ impl ApplicationHandler for App {
         // The GPU took the device away (a driver reset, TDR): the loop ends with a reason, so the next start can
         // make it again, rather than the shell drawing into a device that is gone.
         if self.state.as_ref().is_some_and(|state| state.gpu.lost()) {
+            self.lost = Some("the GPU device was lost");
             eprintln!("window: the GPU device was lost; exiting so the next start can make it again");
             event_loop.exit();
             return;
@@ -2490,6 +2511,7 @@ impl App {
                 state.config.width = size.width;
                 state.config.height = size.height;
                 if reconfigure(&state.gpu, &state.surface, &state.config, &mut self.refusals) == Configured::Lost {
+                    self.lost = Some("the swap chain could not be configured after the window resized");
                     event_loop.exit();
                     return;
                 }
@@ -2519,6 +2541,7 @@ impl App {
                 if self.refusals.pending()
                     && reconfigure(&state.gpu, &state.surface, &state.config, &mut self.refusals) == Configured::Lost
                 {
+                    self.lost = Some("the swap chain's reconfigure was refused again");
                     event_loop.exit();
                     return;
                 }
@@ -2549,6 +2572,7 @@ impl App {
                         if reconfigure(&state.gpu, &state.surface, &state.config, &mut self.refusals)
                             == Configured::Lost
                         {
+                            self.lost = Some("the swap chain was lost");
                             event_loop.exit();
                             return;
                         }
@@ -2557,6 +2581,7 @@ impl App {
                     }
                     wgpu::CurrentSurfaceTexture::Validation => {
                         // No scope catches this one, and wgpu's default is a panic: end cleanly instead.
+                        self.lost = Some("the swap chain gave a validation error");
                         eprintln!("window: ERROR: the swap chain gave a validation error; the device is lost");
                         event_loop.exit();
                         return;
@@ -2860,6 +2885,12 @@ mod tests {
         times.frame(later + ms(4), later + ms(11), later + ms(12), true);
         assert_eq!((times.moving, times.late, times.from_rest), (2, 0, 2));
         assert_eq!((times.gap_most, times.from_rest_wait_most), (ms(8), ms(3)));
+    }
+
+    #[test]
+    fn a_lost_device_ends_the_process_non_zero_so_the_shell_starts_the_dashboard_again() {
+        assert_eq!(exit_code(None), 0, "a close, Escape or a handover is the user's exit");
+        assert_eq!(exit_code(Some("the swap chain was lost")), 1, "a crash, which the shell's watchdog relaunches");
     }
 
     #[test]

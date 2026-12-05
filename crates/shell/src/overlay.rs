@@ -342,7 +342,7 @@ pub(crate) mod win {
             config.format = format;
             config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
             config.present_mode = wgpu::PresentMode::Fifo;
-            if let Some(error) = configure(gpu, &surface, &config) {
+            if let Some(error) = render::gpu::configure_surface(gpu, &surface, &config) {
                 log(&format!("the swap chain could not be made: {error}"));
                 return None;
             }
@@ -569,7 +569,7 @@ pub(crate) mod win {
             if (self.config.width, self.config.height) != self.size {
                 let mut config = self.config.clone();
                 (config.width, config.height) = self.size;
-                if let Some(error) = configure(gpu, surface, &config) {
+                if let Some(error) = render::gpu::configure_surface(gpu, surface, &config) {
                     let size = format!("{}x{}", config.width, config.height);
                     self.give_up(&format!("the swap chain could not be made {size}: {error}"));
                     return None;
@@ -584,7 +584,7 @@ pub(crate) mod win {
                 }
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    match configure(gpu, surface, &self.config) {
+                    match render::gpu::configure_surface(gpu, surface, &self.config) {
                         Some(error) => self.give_up(&format!("the swap chain could not be made again: {error}")),
                         None => unsafe { composition.commit() },
                     }
@@ -627,25 +627,6 @@ pub(crate) mod win {
             self.composition = None;
             unsafe { DestroyWindow(self.hwnd) };
         }
-    }
-
-    /// Configures the surface, returning what went wrong rather than letting wgpu panic over it.
-    pub(crate) fn configure(
-        gpu: &Gpu,
-        surface: &wgpu::Surface<'_>,
-        config: &wgpu::SurfaceConfiguration,
-    ) -> Option<String> {
-        let filters = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation];
-        let scopes = filters.map(|filter| gpu.device.push_error_scope(filter));
-        surface.configure(&gpu.device, config);
-        // Popped in the reverse of the order they were pushed in.
-        let mut errors = Vec::new();
-        for scope in scopes.into_iter().rev() {
-            if let Some(error) = pollster::block_on(scope.pop()) {
-                errors.push(error.to_string());
-            }
-        }
-        (!errors.is_empty()).then(|| errors.join("; "))
     }
 }
 
