@@ -19,6 +19,14 @@ use crate::{Game, Start};
 pub trait Opener {
     fn open(&mut self, start: &Start) -> Result<(), String>;
 
+    /// Starts an App (`Start::Program`, or a Store app's `shell:AppsFolder` address), and names the process ids the
+    /// Dashboard itself started so that an App Quit may end only those, never an instance the user started outside
+    /// the Dashboard. Empty where the id is not known; by default it opens the App as [`Opener::open`] does.
+    fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
+        self.open(start)?;
+        Ok(Vec::new())
+    }
+
     /// An opener of its own, the same as this one, that a thread may keep: for an installer whose own route answers
     /// later, on a thread of its own, and falls back to the store's way only then (Steam's client over its
     /// debugger, which may not answer). None (the default) where there is none to give: the installer then takes

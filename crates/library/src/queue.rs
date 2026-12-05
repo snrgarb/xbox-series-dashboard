@@ -46,9 +46,9 @@
 //!
 //! [`spawn`] runs all this on a thread of its own, which polls once a second while there is something to follow,
 //! every [`WATCH_EVERY`] seconds otherwise, and wakes whoever started it when the Queue or the library has changed.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,6 +103,9 @@ pub const STALLED_AFTER: f64 = 10.0;
 /// How much of the speed between two looks a download's speed takes on: the rest is the speed it had, so that one
 /// burst of Steam's writing does not make it jump.
 pub const SMOOTHING: f64 = 0.5;
+/// How many times an ask that keeps failing is tried before it is said in the log and dropped, so that it does not
+/// hold up the asks after it for ever.
+const ASK_TRIES: u32 = 3;
 
 /// What happened to the Queue, for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -838,24 +841,44 @@ pub struct Handle {
     updates: Receiver<Update>,
 }
 
+/// The thread that sends a [`Handle`]'s updates has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disconnected;
+
 impl Handle {
     pub fn ask(&self, ask: Ask) {
         let _ = self.asks.send(ask);
     }
 
-    /// The latest the thread has to say, if it has said anything since this was last asked.
-    pub fn take(&self) -> Option<Update> {
+    /// The latest the thread has to say, if it has said anything since this was last asked; an error when the
+    /// thread that sends them has stopped.
+    pub fn take(&self) -> Result<Option<Update>, Disconnected> {
         let mut latest: Option<Update> = None;
-        while let Ok(update) = self.updates.try_recv() {
-            // A library snapshot is kept, should a later update carry only the Queue, and every Toast.
-            let (library, mut tell) = match latest {
-                Some(latest) => (update.library.or(latest.library), latest.tell),
-                None => (update.library, Vec::new()),
-            };
-            tell.extend(update.tell);
-            latest = Some(Update { queue: update.queue, library, tell });
+        loop {
+            match self.updates.try_recv() {
+                Ok(update) => {
+                    // A library snapshot is kept, should a later update carry only the Queue, and every Toast.
+                    let (library, mut tell) = match latest {
+                        Some(latest) => (update.library.or(latest.library), latest.tell),
+                        None => (update.library, Vec::new()),
+                    };
+                    tell.extend(update.tell);
+                    latest = Some(Update { queue: update.queue, library, tell });
+                }
+                Err(TryRecvError::Empty) => return Ok(latest),
+                // What it said just before it stopped is taken; the next look finds it gone.
+                Err(TryRecvError::Disconnected) if latest.is_some() => return Ok(latest),
+                Err(TryRecvError::Disconnected) => return Err(Disconnected),
+            }
         }
-        latest
+    }
+
+    /// A handle for a thread that has already stopped: what a store holds until it is told.
+    #[doc(hidden)]
+    pub fn stopped() -> Self {
+        let (asks, _) = mpsc::channel();
+        let (_, updates) = mpsc::channel();
+        Self { asks, updates }
     }
 }
 
@@ -885,59 +908,145 @@ fn follow(
     let mut follower = Follower::new(sources);
     let clock = std::time::Instant::now();
     let mut first = true;
-    loop {
-        let Polled { changes, library_changed, moved } =
-            follower.poll_at(&mut db, crate::now(), clock.elapsed().as_secs_f64())?;
-        // The first look says what it found whenever the Queue holds anything, so that the screens have what each
-        // store can be asked of its games (`Queued::can`), which no Queue read from the database carries.
-        let holds = first && !db.queue()?.entries.is_empty();
-        if !changes.is_empty() || library_changed || moved || holds {
-            let name = |game: i64| db.game(game).ok().flatten().map_or_else(|| format!("game {game}"), |g| g.name);
-            for change in &changes {
-                eprintln!("{}", describe(change, &name));
-            }
-            let library = if library_changed { Some(db.snapshot()?) } else { None };
-            let tell = tells(&changes, first, &follower);
-            if send.send(Update { queue: follower.queue(&db)?, library, tell }).is_err() {
-                return Ok(());
-            }
-            wake();
-        }
-        first = false;
-        // With nothing to follow, it still looks every few seconds: an install started in the store's own client
-        // joins the Queue, and a game installed or uninstalled there reads so (`Follower::watch_installed`).
-        let wait = if follower.busy(&db)? { POLL } else { Duration::from_secs(WATCH_EVERY) };
-        let next = asked.recv_timeout(wait);
-        match next {
-            Ok(Ask::Install(game)) => {
-                if follower.asked_install(&mut db, game, crate::now())? {
-                    let name = db.game(game)?.map_or_else(|| format!("game {game}"), |g| g.name);
-                    eprintln!("{}", describe(&Change::Joined { game, asked: true }, &|_| name.clone()));
-                    let update = Update { queue: follower.queue(&db)?, library: None, tell: vec![Tell::Queued(game)] };
-                    if send.send(update).is_err() {
-                        return Ok(());
+    let mut pending = Pending::default();
+    let what = format!("queue: {}", path.display());
+    crate::threads::follow(&what, asked, |asked, ask| {
+        look(&mut db, &mut follower, &clock, &mut first, send, wake, asked, ask, &mut pending)
+    })
+}
+
+/// Whether carrying out an ask says the thread should go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    On,
+    Stop,
+}
+
+/// The asks the thread has still to carry out, in the order they came, each with how many times it has failed.
+#[derive(Default)]
+struct Pending {
+    asks: VecDeque<(Ask, u32)>,
+}
+
+impl Pending {
+    /// Takes the ask that woke the thread and any that came while it was busy with the last.
+    fn gather(&mut self, ask: Option<Ask>, asked: &Receiver<Ask>) {
+        let more = ask.into_iter().chain(std::iter::from_fn(|| asked.try_recv().ok()));
+        self.asks.extend(more.map(|ask| (ask, 0)));
+    }
+
+    /// Carries out each ask in turn with `turn`, keeping one that failed for the next look, in its place in the
+    /// order: after [`ASK_TRIES`] failures it is said in the log and dropped, so that it does not hold up the asks
+    /// after it for ever. Gives the first error, if any, so that the next look is backed off.
+    fn carry_out(&mut self, what: &str, mut turn: impl FnMut(&Ask) -> Result<Flow>) -> Result<Flow> {
+        let mut waiting = VecDeque::new();
+        let mut first: Option<anyhow::Error> = None;
+        for (ask, tries) in std::mem::take(&mut self.asks) {
+            match turn(&ask) {
+                Ok(Flow::On) => {}
+                Ok(Flow::Stop) => return Ok(Flow::Stop),
+                Err(e) => {
+                    let tries = tries + 1;
+                    if tries < ASK_TRIES {
+                        waiting.push_back((ask, tries));
+                    } else {
+                        eprintln!("{what}: an ask failed {tries} times and was dropped: {e:#}");
                     }
-                    wake();
+                    first.get_or_insert(e);
                 }
             }
-            Ok(Ask::Uninstall(game)) => follower.asked_uninstall(game, crate::now()),
-            Ok(Ask::Cancel(game)) => follower.asked_cancel(game),
-            Ok(Ask::Stopped { game, stop }) => {
-                let (changes, stopped) = follower.stopped_by_store(&mut db, game, stop)?;
+        }
+        self.asks = waiting;
+        match first {
+            Some(e) => Err(e),
+            None => Ok(Flow::On),
+        }
+    }
+}
+
+/// Carries out one ask: what it changes is said in the log, sent, and followed by `wake`. A send that finds no one
+/// says the thread should stop.
+fn answer(
+    db: &mut Database,
+    follower: &mut Follower,
+    ask: &Ask,
+    send: &Sender<Update>,
+    wake: &dyn Fn(),
+) -> Result<Flow> {
+    match ask {
+        Ask::Install(game) => {
+            let game = *game;
+            if follower.asked_install(db, game, crate::now())? {
                 let name = db.game(game)?.map_or_else(|| format!("game {game}"), |g| g.name);
-                for change in &changes {
-                    eprintln!("{}", describe(change, &|_| name.clone()));
-                }
-                let update = Update { queue: follower.queue(&db)?, library: None, tell: vec![Tell::Stopped(stopped)] };
+                eprintln!("{}", describe(&Change::Joined { game, asked: true }, &|_| name.clone()));
+                let update = Update { queue: follower.queue(db)?, library: None, tell: vec![Tell::Queued(game)] };
                 if send.send(update).is_err() {
-                    return Ok(());
+                    return Ok(Flow::Stop);
                 }
                 wake();
             }
-            Ok(Ask::Look) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
+        Ask::Uninstall(game) => follower.asked_uninstall(*game, crate::now()),
+        Ask::Cancel(game) => follower.asked_cancel(*game),
+        Ask::Stopped { game, stop } => {
+            let (changes, stopped) = follower.stopped_by_store(db, *game, stop.clone())?;
+            let name = db.game(*game)?.map_or_else(|| format!("game {game}"), |g| g.name);
+            for change in &changes {
+                eprintln!("{}", describe(change, &|_| name.clone()));
+            }
+            let update = Update { queue: follower.queue(db)?, library: None, tell: vec![Tell::Stopped(stopped)] };
+            if send.send(update).is_err() {
+                return Ok(Flow::Stop);
+            }
+            wake();
+        }
+        Ask::Look => {}
     }
+    Ok(Flow::On)
+}
+
+/// One look at the Queue, and what its thread was asked of since the last: what changed is said in the log, sent,
+/// and followed by `wake`. Gives how long to wait before the next look, or `None` when what it sends to has gone.
+#[allow(clippy::too_many_arguments)]
+fn look(
+    db: &mut Database,
+    follower: &mut Follower,
+    clock: &std::time::Instant,
+    first: &mut bool,
+    send: &Sender<Update>,
+    wake: &dyn Fn(),
+    asked: &Receiver<Ask>,
+    ask: Option<Ask>,
+    pending: &mut Pending,
+) -> Result<Option<Duration>> {
+    // The ask that woke it, and any that came while it was busy with the last: one look follows them all. An ask
+    // that failed is kept, in its place in the order, and tried again after the backoff.
+    pending.gather(ask, asked);
+    if pending.carry_out("queue", |ask| answer(db, follower, ask, send, wake))? == Flow::Stop {
+        return Ok(None);
+    }
+    let Polled { changes, library_changed, moved } =
+        follower.poll_at(db, crate::now(), clock.elapsed().as_secs_f64())?;
+    // The first look says what it found whenever the Queue holds anything, so that the screens have what each
+    // store can be asked of its games (`Queued::can`), which no Queue read from the database carries.
+    let holds = *first && !db.queue()?.entries.is_empty();
+    if !changes.is_empty() || library_changed || moved || holds {
+        let name = |game: i64| db.game(game).ok().flatten().map_or_else(|| format!("game {game}"), |g| g.name);
+        for change in &changes {
+            eprintln!("{}", describe(change, &name));
+        }
+        let library = if library_changed { Some(db.snapshot()?) } else { None };
+        let tell = tells(&changes, *first, follower);
+        if send.send(Update { queue: follower.queue(db)?, library, tell }).is_err() {
+            return Ok(None);
+        }
+        wake();
+    }
+    *first = false;
+    // With nothing to follow, it still looks every few seconds: an install started in the store's own client
+    // joins the Queue, and a game installed or uninstalled there reads so (`Follower::watch_installed`).
+    let wait = if follower.busy(db)? { POLL } else { Duration::from_secs(WATCH_EVERY) };
+    Ok(Some(wait))
 }
 
 #[cfg(test)]
@@ -1513,7 +1622,7 @@ mod tests {
         });
         let wait = |handle: &Handle| {
             wakes.recv_timeout(Duration::from_secs(10)).expect("woken");
-            handle.take().expect("an update")
+            handle.take().ok().flatten().expect("an update")
         };
         handle.ask(Ask::Install(moss));
         let update = wait(&handle);
@@ -1527,5 +1636,59 @@ mod tests {
         assert!(update.queue.is_empty());
         assert_eq!(update.tell, [Tell::Ready(moss)]);
         assert!(update.library.expect("a snapshot").games[0].installed);
+    }
+
+    #[test]
+    fn an_ask_that_fails_is_tried_again_without_holding_up_the_ones_after_it() {
+        let mut pending = Pending::default();
+        let (send, asked) = mpsc::channel();
+        for game in 1..=3 {
+            send.send(Ask::Install(game)).unwrap();
+        }
+        drop(send);
+        pending.gather(None, &asked);
+        let mut turned = Vec::new();
+        let result = pending.carry_out("test", |ask| {
+            let Ask::Install(game) = ask else { unreachable!() };
+            turned.push(*game);
+            if *game == 1 {
+                Err(anyhow::anyhow!("the first failed"))
+            } else {
+                Ok(Flow::On)
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(turned, [1, 2, 3], "the ones after it were carried out all the same");
+        // It comes again, alone, on the next look.
+        let mut again = Vec::new();
+        let result = pending.carry_out("test", |ask| {
+            let Ask::Install(game) = ask else { unreachable!() };
+            again.push(*game);
+            Ok(Flow::On)
+        });
+        assert!(result.is_ok());
+        assert_eq!(again, [1]);
+        assert!(pending.asks.is_empty());
+    }
+
+    #[test]
+    fn an_ask_that_keeps_failing_is_dropped_and_does_not_hold_up_the_next() {
+        let mut pending = Pending::default();
+        pending.asks.push_back((Ask::Install(1), 0));
+        pending.asks.push_back((Ask::Install(2), 0));
+        let mut turned = Vec::new();
+        for _ in 0..ASK_TRIES {
+            let _ = pending.carry_out("test", |ask| {
+                let Ask::Install(game) = ask else { unreachable!() };
+                turned.push(*game);
+                if *game == 1 {
+                    Err(anyhow::anyhow!("never works"))
+                } else {
+                    Ok(Flow::On)
+                }
+            });
+        }
+        assert_eq!(turned, [1, 2, 1, 1], "the first was tried every time; the second once");
+        assert!(pending.asks.is_empty());
     }
 }

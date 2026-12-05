@@ -763,7 +763,8 @@ impl App {
     /// Starts the App with this id, follows it until its window is in front, and keeps when it was started, which
     /// places it in the Guide's list (#345).
     fn start_app(&mut self, app: i64) {
-        if let Some(app) = crate::games::start_app(self.dashboard.library(), app, &mut *self.addresses) {
+        if let Some((app, pids)) = crate::games::start_app(self.dashboard.library(), app, &mut *self.addresses) {
+            shell::app::started(&app, pids);
             self.app_started = Some(shell::app::Started::new(&app));
             let library = self.store.app_opened(app.id);
             self.show(library);
@@ -1957,6 +1958,12 @@ impl ApplicationHandler for App {
             if !read && self.store.sources_read() {
                 self.look_at_storage();
             }
+        }
+        // The library couldn't be opened, or a background thread stopped: the user is told, as of a change refused.
+        for notice in self.store.take_notices() {
+            self.dashboard.notify(&notice);
+            self.stale = true;
+            self.overlay_stale = true;
         }
         if self.store.storage_wanted() {
             self.look_at_storage();
