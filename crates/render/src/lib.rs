@@ -23,6 +23,8 @@ pub mod gpu;
 pub mod offscreen;
 mod text;
 
+use std::borrow::Cow;
+
 use bytemuck::{Pod, Zeroable};
 use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
 use image::RgbaImage;
@@ -249,6 +251,32 @@ struct Texture {
     bind: wgpu::BindGroup,
     /// A video texture: its fourth byte is not alpha, and it is drawn opaque.
     video: bool,
+}
+
+/// A mip chain scaled down so its largest level is within `limit`, each following level halved from the one before
+/// it: the shape of a texture's mips. Borrowed as it is when it already fits.
+fn fit_to_limit(mips: &[RgbaImage], limit: u32) -> Cow<'_, [RgbaImage]> {
+    let (width, height) = mips[0].dimensions();
+    if width <= limit && height <= limit {
+        return Cow::Borrowed(mips);
+    }
+    let scale = f64::from(limit) / f64::from(width.max(height));
+    let (width, height) = (
+        ((f64::from(width) * scale).round() as u32).max(1).min(limit),
+        ((f64::from(height) * scale).round() as u32).max(1).min(limit),
+    );
+    let mut scaled = Vec::with_capacity(mips.len());
+    scaled.push(image::imageops::resize(&mips[0], width, height, image::imageops::FilterType::Triangle));
+    for _ in 1..mips.len() {
+        let last = scaled.last().expect("a level just pushed");
+        let (width, height) = last.dimensions();
+        if width == 1 && height == 1 {
+            break;
+        }
+        let next = ((width / 2).max(1), (height / 2).max(1));
+        scaled.push(image::imageops::resize(last, next.0, next.1, image::imageops::FilterType::Triangle));
+    }
+    Cow::Owned(scaled)
 }
 
 pub struct Renderer {
@@ -494,8 +522,10 @@ impl Renderer {
         })
     }
 
-    /// Uploads a mip chain, largest first.
+    /// Uploads a mip chain, largest first. One larger than the device's biggest texture is scaled down to fit:
+    /// very tall or very wide art would otherwise make a texture that wgpu refuses, which is a panic.
     pub fn add_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mips: &[RgbaImage]) -> TexId {
+        let mips = fit_to_limit(mips, device.limits().max_texture_dimension_2d);
         let (width, height) = mips[0].dimensions();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -948,5 +978,24 @@ impl Renderer {
         self.atlas.trim();
         self.text.trim();
         index
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_texture_bigger_than_the_device_allows_is_scaled_down_instead_of_panicking() {
+        let gpu = crate::gpu::init(crate::gpu::instance(None), None);
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, crate::offscreen::FORMAT);
+        // One pixel over the limit, with a second level: neither may be refused, so neither level can stay over.
+        let mips = [RgbaImage::new(limit + 1, 2), RgbaImage::new(limit.div_ceil(2), 1)];
+        let id = renderer.add_texture(&gpu.device, &gpu.queue, &mips);
+        let texture = &renderer.textures[id.0].as_ref().expect("the texture").texture;
+        assert!(texture.width() <= limit, "{} over {limit}", texture.width());
+        assert!(texture.height() <= limit, "{} over {limit}", texture.height());
+        assert_eq!(texture.width(), limit);
     }
 }

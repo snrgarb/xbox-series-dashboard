@@ -1,4 +1,7 @@
 //! Adapter and device set-up, shared by the window and the offscreen mode.
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
 use wgpu::{Backends, Instance, InstanceDescriptor, PowerPreference, RequestAdapterOptions};
 
 pub struct Gpu {
@@ -6,6 +9,43 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Set when the device is lost: the window's loop reads it and ends, where wgpu would otherwise panic.
+    lost: Arc<AtomicBool>,
+}
+
+impl Gpu {
+    /// Whether the device was lost: the window's loop reads it every turn, and ends so that the next start can make
+    /// the device again.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+}
+
+/// Which kind of error a count is kept for, so a flood of one is logged once rather than every frame.
+const OUT_OF_MEMORY: usize = 0;
+const VALIDATION: usize = 1;
+const INTERNAL: usize = 2;
+
+/// Catches what wgpu would panic on: errors no error scope handled are logged (once per kind, the rest counted),
+/// and a lost device is logged and flagged for the window's loop to act on. A shell's one bad frame must not end it.
+fn catch_errors(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
+    let said = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        let (kind, at) = match &error {
+            wgpu::Error::OutOfMemory { .. } => ("out of memory", OUT_OF_MEMORY),
+            wgpu::Error::Validation { .. } => ("validation", VALIDATION),
+            wgpu::Error::Internal { .. } => ("internal", INTERNAL),
+        };
+        let count = said[at].fetch_add(1, Ordering::SeqCst) + 1;
+        if count == 1 {
+            eprintln!("gpu: ERROR: {kind}: {error}; further errors of this kind are counted, not logged");
+        }
+    }));
+    let lost = lost.clone();
+    device.set_device_lost_callback(move |reason, message| {
+        lost.store(true, Ordering::SeqCst);
+        eprintln!("gpu: ERROR: the device was lost ({reason:?}): {message}");
+    });
 }
 
 /// DX12 on Windows, Vulkan elsewhere.
@@ -64,5 +104,7 @@ pub fn init(instance: Instance, surface: Option<&wgpu::Surface<'_>>) -> Gpu {
         adapter.request_device(&wgpu::DeviceDescriptor { label: Some("home"), ..Default::default() }),
     )
     .expect("request device");
-    Gpu { instance, adapter, device, queue }
+    let lost = Arc::new(AtomicBool::new(false));
+    catch_errors(&device, &lost);
+    Gpu { instance, adapter, device, queue, lost }
 }
