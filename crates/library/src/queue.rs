@@ -1620,19 +1620,31 @@ mod tests {
         let handle = spawn(path, sources, move || {
             let _ = woken.send(());
         });
-        let wait = |handle: &Handle| {
-            wakes.recv_timeout(Duration::from_secs(10)).expect("woken");
-            handle.take().ok().flatten().expect("an update")
-        };
+        /// The next update that `until` takes, skipping those before it: a slower runner may send a look between
+        /// the ask and the state it brings (the "Queued" read after "asked for", before "Installing..."). Bounded,
+        /// so a state that never comes fails rather than hangs.
+        fn wait_until(wakes: &mpsc::Receiver<()>, handle: &Handle, mut until: impl FnMut(&Update) -> bool) -> Update {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "the update waited for did not come in time");
+                wakes.recv_timeout(left).expect("woken");
+                if let Some(update) = handle.take().ok().flatten() {
+                    if until(&update) {
+                        return update;
+                    }
+                }
+            }
+        }
         handle.ask(Ask::Install(moss));
-        let update = wait(&handle);
+        let update = wait_until(&wakes, &handle, |update| update.tell == [Tell::Queued(moss)]);
         assert_eq!((update.queue.status(moss), update.tell), (Some(model::queue::QUEUED), vec![Tell::Queued(moss)]));
         fake.report(&[("1", InstallState::Downloading { done: 1, total: 2 })]);
-        let update = wait(&handle);
+        let update = wait_until(&wakes, &handle, |update| update.queue.status(moss) == Some(model::queue::INSTALLING));
         assert_eq!((update.queue.status(moss), update.tell), (Some(model::queue::INSTALLING), vec![]));
         fake.report(&[]);
         fake.set_installed("1", true);
-        let update = wait(&handle);
+        let update = wait_until(&wakes, &handle, |update| update.tell == [Tell::Ready(moss)]);
         assert!(update.queue.is_empty());
         assert_eq!(update.tell, [Tell::Ready(moss)]);
         assert!(update.library.expect("a snapshot").games[0].installed);
