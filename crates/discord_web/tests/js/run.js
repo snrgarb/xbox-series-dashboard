@@ -421,9 +421,13 @@ const F1 = "100000000000000001", F2 = "100000000000000002", GROUP = "10000000000
   await check("without Discord's reply action nothing is sent and the key is optional health", async () => {
     const p = page({ noActions: ["reply"] });
     p.run();
-    await sleep(150);
-    assert.strictEqual(p.last("health").ok, true);
-    assert.deepStrictEqual(p.last("health").found.reply, []);
+    // Until its health is said: the earlier checks' page scripts keep polling in this one node process, so a slow
+    // runner can take longer than a fixed pause before this page's first look runs (CI on GitHub's runners).
+    for (let waited = 0; !p.last("health") && waited < 3000; waited += 50) await sleep(50);
+    const health = p.last("health");
+    assert.ok(health, "health was said");
+    assert.strictEqual(health.ok, true);
+    assert.deepStrictEqual(health.found.reply, []);
     p.win.__xsdDirect.send({ seq: 3, channel: F1, text: "never", reply: p.world.pool[F1][0].id });
     await sleep(100);
     const a = acts(p, 3);
