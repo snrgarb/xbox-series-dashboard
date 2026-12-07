@@ -86,7 +86,8 @@ impl Launch {
 /// a game added by hand is started as a program, and its launcher may hand off to a program outside the game's
 /// folder. What the source starts on its own is not the game's (Battle.net's client, #172: its windows and
 /// processes would count as the game, and Force quit would end the client), so its pids are not kept. An address
-/// (`steam://…`) is opened as before, and gives no pid.
+/// (`steam://…`, an Epic or GOG URL, `shell:AppsFolder`) is opened as before and gives no pid to root on: the pid
+/// Windows names for it can be a store client that was cold-started to take it, not the game.
 #[cfg_attr(not(windows), allow(dead_code))]
 struct Recording<'a> {
     open: &'a mut dyn Addresses,
@@ -98,18 +99,18 @@ struct Recording<'a> {
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Addresses for Recording<'_> {
     fn open(&mut self, start: &Start) -> Result<(), String> {
-        if start == self.own {
+        if self.roots_start(start) {
             self.pids.extend(self.open.start(start)?);
             Ok(())
         } else {
-            // Anything else the source opens goes through as before, with no pids kept.
+            // An address, or anything else the source opens on its own, goes through as before, with no pids kept.
             self.open.open(start)
         }
     }
 
     fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
         let pids = self.open.start(start)?;
-        if start == self.own {
+        if self.roots_start(start) {
             self.pids.extend(pids.iter().copied());
         }
         Ok(pids)
@@ -133,6 +134,14 @@ impl Addresses for Recording<'_> {
 
     fn stopped(&mut self, game: &Game, stop: &Stop) {
         self.open.stopped(game, stop);
+    }
+}
+
+impl Recording<'_> {
+    /// Whether `start` is the game's own, and a program: only a `Start::Program` roots anything, since an address's
+    /// pid can be a store client that Windows started to take it.
+    fn roots_start(&self, start: &Start) -> bool {
+        start == self.own && matches!(start, Start::Program { .. })
     }
 }
 
@@ -196,6 +205,21 @@ mod tests {
         }
         assert_eq!(opening.started, [own], "the game's own start was run, and its pid kept");
         assert_eq!(opening.opened, [client], "what the source started on its own went through without a pid");
+    }
+
+    #[test]
+    fn an_address_start_roots_nothing() {
+        for address in ["steam://rungameid/440", "com.epicgames.launcher://apps/x", "shell:AppsFolder\\a"] {
+            let own = Start::Address(address.into());
+            let mut opening = Opening::default();
+            {
+                let mut recording = Recording { open: &mut opening, own: &own, pids: Vec::new() };
+                recording.open(&own).unwrap();
+                assert!(recording.pids.is_empty(), "{address}: an address gives no pid to root on");
+            }
+            assert_eq!(opening.opened, [own], "{address}: opened as before, not started for a pid");
+            assert!(opening.started.is_empty(), "{address}: no pid was asked for");
+        }
     }
 }
 
@@ -405,7 +429,11 @@ mod win {
             }
             self.next_look = now + LOOK_EVERY;
             let since_last = now - std::mem::replace(&mut self.looked, now);
-            let mut look = look(&self.prefixes, &self.game_roots(), self.home);
+            let roots = self.game_roots();
+            // Only a launch with a started root takes a process list on every look: without one, the windows tell,
+            // as before, and the processes are read only when there is no window (`running_under`).
+            let rooted = !roots.is_empty();
+            let mut look = look(&self.prefixes, &roots, self.home);
             // What the game's processes are now, with when each started: roots for the next look.
             self.known = std::mem::take(&mut look.roots);
             let running = self.source.running(&self.playing);
@@ -454,11 +482,11 @@ mod win {
                     // the user): over once its store and the desktop have shown nothing of it for a while.
                     // A process of a program in the game's folder with no window yet (Battle.net's games start a
                     // small switcher, `Base.exe`, which starts the game itself: #172) is the game on its way.
-                    if !self.seen && !look.running.is_empty() {
-                        log(&format!(
-                            "no window of the game's yet, its processes running: {}",
-                            look.running.join(", ")
-                        ));
+                    // With a started root the look already has its processes; without one, they are read now that
+                    // there is no window to tell by, as before.
+                    let left = if rooted { look.running } else { crate::freeze::running_under(&self.prefixes) };
+                    if !self.seen && !left.is_empty() {
+                        log(&format!("no window of the game's yet, its processes running: {}", left.join(", ")));
                         self.seen = true;
                     }
                     if !self.seen {
@@ -484,7 +512,7 @@ mod win {
                         }
                         return Step::Same;
                     }
-                    self.gone(now, running, &look.running, overlay)
+                    self.gone(now, running, &left, overlay)
                 }
             }
         }
@@ -956,16 +984,18 @@ mod win {
         /// How the largest is cloaked (`DWMWA_CLOAKED`): 0, or 2 where the shell has set the game aside (Xbox
         /// mode, with Home in front).
         cloaked: u32,
-        /// The game's processes still running, as "name (id)".
+        /// The game's processes still running, as "name (id)": empty when the launch has no started root, which
+        /// takes no process list on a look.
         running: Vec<String>,
-        /// Those processes by id and start time, to count as roots on the next look.
+        /// Those of them rooted in the Dashboard's start, by id and start time, to count as roots on the next look.
         roots: Vec<Root>,
     }
 
     struct Search<'a> {
         prefixes: &'a [String],
-        /// The pids of the game's processes, looked up once before the windows are: those under the folder and the
-        /// descendants of the program the Dashboard started.
+        /// The pids of the game's processes, looked up once before the windows are when there is a started root:
+        /// those under the folder and the descendants of the roots. Empty without one, when each window's owner
+        /// path decides instead.
         pids: std::collections::BTreeSet<u32>,
         screen: f64,
         best: f64,
@@ -973,17 +1003,24 @@ mod win {
         look: Look,
     }
 
-    /// The visible windows of the game's processes. `home` is the size of the screen. The processes are looked at
-    /// once, for both the windows and what still runs: a child's parent may have gone by the next look.
+    /// The visible windows of the game's processes. `home` is the size of the screen. A launch with a started root
+    /// takes one look at the running processes, for both the windows and what still runs (a child's parent may have
+    /// gone by the next look); without one, no process list is taken at all and each window's owner path decides, as
+    /// before.
     fn look(prefixes: &[String], roots: &[Root], home: HWND) -> Look {
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetWindowRect(home, &mut rect) };
         let screen = ((rect.right - rect.left) as f64 * (rect.bottom - rect.top) as f64).max(1.0);
-        let game = crate::freeze::game_here(prefixes, roots);
-        let mut search = Search { prefixes, pids: game.pids, screen, best: 0.0, largest: 0.0, look: Look::default() };
+        let (pids, running, roots) = if roots.is_empty() {
+            (std::collections::BTreeSet::new(), Vec::new(), Vec::new())
+        } else {
+            let game = crate::freeze::game_here(prefixes, roots);
+            (game.pids, game.running, game.roots)
+        };
+        let mut search = Search { prefixes, pids, screen, best: 0.0, largest: 0.0, look: Look::default() };
         unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
-        search.look.running = game.running;
-        search.look.roots = game.roots;
+        search.look.running = running;
+        search.look.roots = roots;
         search.look
     }
 
