@@ -123,9 +123,13 @@ fn prefix(dir: &str) -> String {
 
 /// The prefixes a program in the folder may have: the folder as it is given and as it is past junctions and `subst`
 /// drives (`real`), since a program's path may be either. An Xbox game is registered under `WindowsApps`, a link,
-/// while Windows says its program runs from `<drive>\XboxGames\<game>\Content` (seen 2026-11-16). Never a root
-/// that a junction comes to. Lower case, backslashes, a trailing one.
+/// while Windows says its program runs from `<drive>\XboxGames\<game>\Content` (seen 2026-11-16). None where the
+/// folder is a drive's or a share's root: every program on it would be the game's, so only the roots the Dashboard
+/// started count then. Lower case, backslashes, a trailing one.
 pub(crate) fn prefixes(dir: &str, real: Option<String>) -> Vec<String> {
+    if is_root(dir) {
+        return Vec::new();
+    }
     let mut prefixes = vec![prefix(dir)];
     if let Some(real) = real.filter(|real| !is_root(real)).map(|real| prefix(&real)) {
         if !prefixes.contains(&real) {
@@ -141,12 +145,12 @@ pub(crate) fn prefixes_here(dir: &str) -> Vec<String> {
     prefixes(dir, std::fs::canonicalize(dir).ok().map(|real| real.to_string_lossy().into_owned()))
 }
 
-/// The pids of the game's processes on this machine: those a program of which is under one of `prefixes`, the roots
-/// the Dashboard started, and every descendant of either. Asked to tell the game's windows and processes from
-/// another's, and to end or freeze them: a game added by hand may hand off to a launcher outside its folder.
+/// The game's processes on this machine, found from one look at the running ones: asked to tell the game's windows
+/// and processes from another's, and to end or freeze them. A game added by hand may hand off to a launcher outside
+/// its folder, and a process found on an earlier look may outlive the parent that linked it to the game.
 #[cfg(windows)]
-pub(crate) fn game_pids_here(prefixes: &[String], roots: &[Root]) -> BTreeSet<u32> {
-    game_pids(&*system(), prefixes, roots)
+pub(crate) fn game_here(prefixes: &[String], roots: &[Root]) -> GameProcesses {
+    game(&*system(), prefixes, roots)
 }
 
 /// The game's processes on this machine, as "name (id)": asked to tell it still running when it has no window.
@@ -162,18 +166,47 @@ pub(crate) fn root_of(id: u32) -> Option<Root> {
     system().start_time(id).ok().filter(|&started| started != 0).map(|started| Root { id, started })
 }
 
-/// The game's pids, given the processes: those whose program is under one of `prefixes`, the roots the Dashboard
-/// started (each matching the id and the start time it was recorded with), and every descendant of either.
+/// What one look at the running processes found of the game.
+#[derive(Debug, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct GameProcesses {
+    /// Their pids: to tell their windows from another's.
+    pub pids: BTreeSet<u32>,
+    /// Each as "name (id)", for saying what still runs.
+    pub running: Vec<String>,
+    /// Each by id and start time: the game's roots for the next look, so a process whose parent has gone is still
+    /// the game's while it runs with the same start time.
+    pub roots: Vec<Root>,
+}
+
+/// The game's processes, found from one look at the running ones.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn game(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> GameProcesses {
+    let processes = system.list();
+    let pids = game_in(&processes, system.own_id(), &prefix(&system.windows_dir()), prefixes, roots);
+    let mut found = GameProcesses { pids, running: Vec::new(), roots: Vec::new() };
+    for process in &processes {
+        if !found.pids.contains(&process.id) {
+            continue;
+        }
+        found.running.push(format!("{} ({})", process.name, process.id));
+        if let Some(started) = process.started {
+            found.roots.push(Root { id: process.id, started });
+        }
+    }
+    found
+}
+
+/// The game's pids, given the processes: those whose program is under one of `prefixes`, the `roots` (the processes
+/// the Dashboard started, and those found on an earlier look, each matching the id and the start time it was
+/// recorded with), and every descendant of either.
 ///
 /// A child belongs to its parent only while the parent is still the process that started it: the parent's start time
 /// must be known and not later than the child's. A pid reused after the parent died therefore adopts no stranger, and
 /// an unknown start time on either side means the link is not taken. Never this process, pid 0, or a process of
 /// Windows' (its program under the Windows folder, or a path that can't be read), though such a process may sit
 /// between two of the game's: a launcher's `cmd.exe` starts the game, and still starts it.
-fn game_pids(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> BTreeSet<u32> {
-    let processes = system.list();
-    let own = system.own_id();
-    let windows = prefix(&system.windows_dir());
+fn game_in(processes: &[Process], own: u32, windows: &str, prefixes: &[String], roots: &[Root]) -> BTreeSet<u32> {
     let under = |process: &Process| {
         process.path.as_deref().map(normal).is_some_and(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)))
     };
@@ -187,7 +220,7 @@ fn game_pids(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> BTr
     // Descendants, a round at a time, since a child may be listed before its parent.
     loop {
         let mut added = false;
-        for process in &processes {
+        for process in processes {
             if game.contains(&process.id) || !game.contains(&process.parent) {
                 continue;
             }
@@ -208,36 +241,32 @@ fn game_pids(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> BTr
         processes.iter().find(|process| process.id == *id).is_some_and(|process| {
             process.id != own
                 && process.id != 0
-                && process.path.as_deref().map(normal).is_some_and(|path| !path.starts_with(&windows))
+                && process.path.as_deref().map(normal).is_some_and(|path| !path.starts_with(windows))
         })
     });
     game
 }
 
-/// The game's processes still running on this machine, as "name (id)": those under one of `prefixes`, the roots the
-/// Dashboard started and their descendants. Asked when the game has no window left, to tell a game that has gone
-/// from one between windows or handing off to another of its programs.
-#[cfg(windows)]
-pub(crate) fn running_under(prefixes: &[String], roots: &[Root]) -> Vec<String> {
-    running(&*system(), prefixes, roots)
+/// The game's pids, asked to tell the game's windows and processes from another's.
+#[cfg(test)]
+fn game_pids(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> BTreeSet<u32> {
+    game_in(&system.list(), system.own_id(), &prefix(&system.windows_dir()), prefixes, roots)
 }
 
-/// The game's processes on this machine: those under one of `prefixes`, the roots the Dashboard started, and their
-/// descendants.
+/// The game's processes on this machine: those under one of `prefixes`, the roots the Dashboard started or found
+/// earlier, and their descendants.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn game_processes(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> Vec<Process> {
-    let game = game_pids(system, prefixes, roots);
-    system.list().into_iter().filter(|process| game.contains(&process.id)).collect()
+    let processes = system.list();
+    let game = game_in(&processes, system.own_id(), &prefix(&system.windows_dir()), prefixes, roots);
+    processes.into_iter().filter(|process| game.contains(&process.id)).collect()
 }
 
 /// The game's processes still running on this machine, as "name (id)". Asked when the game has no window left, to
 /// tell a game that has gone from one between windows or handing off to another of its programs.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn running(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> Vec<String> {
-    game_processes(system, prefixes, roots)
-        .into_iter()
-        .map(|process| format!("{} ({})", process.name, process.id))
-        .collect()
+    game(system, prefixes, roots).running
 }
 
 /// Whether a folder is a drive's root or a share's, under which every program on it would be.
@@ -369,9 +398,10 @@ impl Freezer {
         let prefixes = prefixes(dir, self.system.final_path(dir));
         let windows = prefix(&self.system.windows_dir());
         let own = self.system.own_id();
-        let game = game_pids(&*self.system, &prefixes, roots);
+        let processes = self.system.list();
+        let game = game_in(&processes, own, &windows, &prefixes, roots);
         let mut found = Vec::new();
-        for process in self.system.list() {
+        for process in processes {
             if process.id == own || process.id == 0 {
                 continue;
             }
@@ -774,6 +804,41 @@ mod tests {
         let game = game_pids(&fake, &prefixes(GAME_DIR, None), &[Root { id: 200, started: 900 }]);
         assert!(game.contains(&200), "the root is the Dashboard's own start");
         assert!(!game.contains(&201), "a parent that started after its child is not that child's parent");
+    }
+
+    #[test]
+    fn a_root_pid_reused_by_a_stranger_counts_neither_it_nor_its_children() {
+        let fake = Fake::default();
+        // The root the Dashboard started has ended; another process now has its id, and started later.
+        fake.spawn(200, 0, "C:\\Launcher\\Launcher.exe", 2000);
+        fake.spawn(201, 200, "C:\\Elsewhere\\game.exe", 2100);
+        let game = game_pids(&fake, &prefixes(GAME_DIR, None), &[Root { id: 200, started: 500 }]);
+        assert!(game.is_empty(), "a different process with the root's id is not the root, nor is its child");
+    }
+
+    #[test]
+    fn a_process_known_from_an_earlier_look_is_still_the_games_after_its_parent_goes() {
+        let fake = Fake::default();
+        // The Dashboard started a .cmd (100) which started a launcher (101) which started the game (102) outside the
+        // folder. The launcher has since exited, so the game no longer reaches the .cmd by its parent chain.
+        fake.spawn(100, 0, "C:\\Windows\\System32\\cmd.exe", 500);
+        fake.spawn(102, 101, "C:\\MK8-online\\builds\\abc\\mk8drecomp.exe", 700);
+        let known = [Root { id: 100, started: 500 }, Root { id: 102, started: 700 }];
+        let game = game_pids(&fake, &prefixes(GAME_DIR, None), &known);
+        assert!(game.contains(&102), "a process found on an earlier look is still the game's");
+        assert!(!game.contains(&100), "the started cmd.exe is Windows' own, never the game's to end");
+    }
+
+    #[test]
+    fn at_a_drives_root_only_the_started_programs_processes_count() {
+        let fake = Fake::default();
+        fake.spawn(100, 0, "C:\\Windows\\System32\\cmd.exe", 500);
+        fake.spawn(101, 100, "C:\\Games\\MK8\\play-mk8.exe", 600);
+        fake.spawn(200, 0, "C:\\other\\x.exe", 700);
+        let game = game_pids(&fake, &prefixes("C:\\", None), &[Root { id: 100, started: 500 }]);
+        assert!(!game.contains(&200), "an unrelated program on the drive is not the game");
+        assert!(game.contains(&101), "a child of the started program still is");
+        assert!(!game.contains(&100), "the started cmd.exe is Windows' own, never the game's to end");
     }
 
     #[test]
