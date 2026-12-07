@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use model::{Agreement, Game, KeptInFront, Reply, Source, Start, Stop};
 
+#[cfg(windows)]
 use crate::freeze::Root;
 use crate::store::Addresses;
 use crate::{Freezer, Overlay};
