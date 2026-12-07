@@ -1269,8 +1269,16 @@ mod tests {
     }
 
     fn game(battlenet: &BattleNet, code: &str) -> Game {
-        let games = battlenet.read().unwrap().unwrap().library.games;
-        games.into_iter().find(|g| g.source_id == code).unwrap()
+        let mut found = None;
+        wait(&format!("the library to list {code}"), || {
+            found = battlenet
+                .read()
+                .ok()
+                .flatten()
+                .and_then(|read| read.library.games.into_iter().find(|g| g.source_id == code));
+            found.is_some()
+        });
+        found.unwrap()
     }
 
     /// A desktop that shows what a test says: the client's processes and main window, and the game's process.
@@ -1370,7 +1378,11 @@ mod tests {
         let posted = |finalized: bool| {
             lines.iter().any(|l| {
                 l.contains("POST /install/larkspur {")
-                    && l.contains("\"selected_locale\":\"enUS\"")
+                    && standin::LOCALES.iter().any(|locale| {
+                        l.contains(&format!("\"selected_locale\":\"{locale}\""))
+                            && l.contains(&format!("\"selected_asset_locale\":\"{locale}\""))
+                            && l.contains(&format!("\"language\":[\"{locale}\"]"))
+                    })
                     && l.contains(&format!("\"finalized\":{finalized}"))
             })
         };

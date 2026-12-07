@@ -324,7 +324,7 @@ pub fn write(root: &Path, spec: &Fixture) -> io::Result<()> {
             }));
         }
     }
-    std::fs::write(agent.join("product.db"), database.finish())?;
+    replace(&agent.join("product.db"), &database.finish())?;
     // The client's own: the uids it knows (each product the fake had from the start, and those of the catalogue, as
     // though the user had looked at each in the client; never what the stand-in Agent installed, whose uid is
     // whatever it was asked), and the account's country.
@@ -336,20 +336,43 @@ pub fn write(root: &Path, spec: &Fixture) -> io::Result<()> {
         games.insert(uid, serde_json::json!({ "Resumable": "false", "ServerUid": "" }));
     }
     let config = serde_json::json!({ "Client": {}, "Games": games });
-    std::fs::write(root.join(CONFIG), serde_json::to_string_pretty(&config).map_err(io::Error::other)?)?;
+    replace(&root.join(CONFIG), serde_json::to_string_pretty(&config).map_err(io::Error::other)?.as_bytes())?;
     write_cache(&root.join(CACHE), spec).map_err(io::Error::other)?;
     let aggregate = serde_json::json!({ "installed": aggregate });
     let json = |value: &serde_json::Value| serde_json::to_string_pretty(value).map_err(io::Error::other);
-    std::fs::write(agent.join("aggregate.json"), json(&aggregate)?)?;
+    replace(&agent.join("aggregate.json"), json(&aggregate)?.as_bytes())?;
     let catalogue: Vec<serde_json::Value> = spec
         .available
         .iter()
         .filter(|a| !a.cache_only)
         .map(|a| serde_json::json!({ "uid": a.uid, "code": a.code, "name": a.name }))
         .collect();
-    std::fs::write(root.join(CATALOGUE), json(&serde_json::Value::Array(catalogue))?)?;
-    std::fs::write(root.join(SPEC), serde_json::to_string_pretty(spec).map_err(io::Error::other)?)?;
-    Registry::write(&root.join(REGISTRY), &keys)
+    replace(&root.join(CATALOGUE), json(&serde_json::Value::Array(catalogue))?.as_bytes())?;
+    replace(&root.join(SPEC), serde_json::to_string_pretty(spec).map_err(io::Error::other)?.as_bytes())?;
+    let registry = root.join(REGISTRY);
+    let beside = beside(&registry);
+    Registry::write(&beside, &keys)?;
+    std::fs::rename(&beside, &registry).inspect_err(|_| {
+        let _ = std::fs::remove_file(&beside);
+    })
+}
+
+/// Writes `bytes` at `path` whole: a file beside it, renamed over, so a reader there sees the old file or the new and
+/// never half of either (the stand-in Agent rewrites the fake while the source reads it).
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let beside = beside(path);
+    std::fs::write(&beside, bytes)?;
+    std::fs::rename(&beside, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&beside);
+    })
+}
+
+/// A name beside `path` for a file written before it is renamed over.
+fn beside(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{name}.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// The client's cache as the TV PC's had it: `key_value_store`, with the account's country among the features'
@@ -443,8 +466,10 @@ pub fn write_client_cache(
 ) -> rusqlite::Result<()> {
     let _ = std::fs::remove_file(path);
     let db = rusqlite::Connection::open(path)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.execute_batch(
-        "CREATE TABLE key_value_store (key TEXT NOT NULL, value TEXT NOT NULL, UNIQUE(key) ON CONFLICT REPLACE)",
+        "DROP TABLE IF EXISTS key_value_store;
+         CREATE TABLE key_value_store (key TEXT NOT NULL, value TEXT NOT NULL, UNIQUE(key) ON CONFLICT REPLACE)",
     )?;
     db.execute(
         "INSERT INTO key_value_store (key, value) VALUES (?1, ?2), ('other', 'x')",
@@ -468,7 +493,8 @@ pub fn write_client_cache(
     let root =
         put(serde_json::json!({"fragment_id": "root", "fragments": listed, "version": 2}).to_string().as_bytes())?;
     db.execute_batch(
-        "CREATE TABLE catalog_cache (component TEXT NOT NULL, version INTEGER NOT NULL, digest_hash TEXT,
+        "DROP TABLE IF EXISTS catalog_cache;
+         CREATE TABLE catalog_cache (component TEXT NOT NULL, version INTEGER NOT NULL, digest_hash TEXT,
          signature_hash TEXT, UNIQUE(component, version) ON CONFLICT REPLACE)",
     )?;
     // An older version first, whose file is gone: the newest that is there is read.
