@@ -117,7 +117,7 @@ fn all_suspended(threads: &[(u32, u32)]) -> Option<bool> {
 /// than to hide one that is running (#352).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_running(has_window: bool, processes: &[Option<bool>]) -> bool {
-    has_window && (processes.is_empty() || processes.iter().any(|suspended| *suspended != Some(true)))
+    has_window && processes.iter().any(|suspended| *suspended != Some(true))
 }
 
 /// How long after its start an App's window is looked for.
@@ -456,16 +456,18 @@ mod win {
         (family, image)
     }
 
-    /// A window of the App's, and the process ids of the App's own behind it: a Store app's frame is
-    /// ApplicationFrameHost's, so its ids come from the app's own child window.
+    /// A window of the App's; the process ids of the App's own behind it were what judged it.
     pub(super) struct Found {
         pub(super) window: HWND,
-        pub(super) pids: Vec<u32>,
     }
 
     struct Search<'a> {
         whose: &'a Whose,
         found: Vec<Found>,
+        /// Whether Quit asked for every window that is up, not just the highest.
+        all: bool,
+        /// One snapshot of the system's processes, read when the first candidate window is found.
+        suspended: Option<HashMap<u32, bool>>,
     }
 
     struct Child<'a> {
@@ -515,8 +517,19 @@ mod win {
         if pids.is_empty() {
             return 1;
         }
-        search.found.push(Found { window, pids });
-        1
+        // Only a window that is the App's costs a system snapshot, and only the first one does: no window, no
+        // snapshot. Each window is judged on its own processes, so a parked one is skipped.
+        let suspended = search.suspended.get_or_insert_with(suspended_pids);
+        if !window_up(&pids, suspended) {
+            return 1;
+        }
+        search.found.push(Found { window });
+        // One look wants the highest window that is up, so nothing below it is asked of; Quit wants every one.
+        if search.all {
+            1
+        } else {
+            0
+        }
     }
 
     /// Whether each process is suspended (every thread it has parked), by pid, from one snapshot of the system's
@@ -572,30 +585,21 @@ mod win {
         suspended
     }
 
-    /// The App's windows that are up, highest on the desktop first as found: each is judged on the processes behind
-    /// it, so a window whose processes are all suspended is skipped and a lower, awake one still counts. For Quit
-    /// (`all`) every window that is up; otherwise only the highest, which is the one looked for. A window alone is
-    /// not enough: Windows leaves a closed Store app's frame up, cloaked by the shell and suspended, until the app is
-    /// next started (#352).
-    pub(super) fn up_windows(found: Vec<Found>, suspended: &HashMap<u32, bool>, all: bool) -> Vec<Found> {
-        let up = found.into_iter().filter(|found| {
-            let processes: Vec<Option<bool>> = found.pids.iter().map(|pid| suspended.get(pid).copied()).collect();
-            super::is_running(true, &processes)
-        });
-        if all {
-            up.collect()
-        } else {
-            up.take(1).collect()
-        }
+    /// Whether a window is up: one of the App's own processes behind it is not suspended. So a window of only
+    /// suspended processes is skipped, and a lower, awake window of the App still counts. A process the snapshot does
+    /// not report, or reports with no threads, counts as awake.
+    pub(super) fn window_up(pids: &[u32], suspended: &HashMap<u32, bool>) -> bool {
+        let processes: Vec<Option<bool>> = pids.iter().map(|pid| suspended.get(pid).copied()).collect();
+        super::is_running(true, &processes)
     }
 
-    /// The App's windows that are up, if one of the App's own processes behind them is not suspended: the highest on
-    /// the desktop only, or every one for Quit.
+    /// The App's windows that are up. Each candidate is judged on the App's own processes behind it against one
+    /// snapshot of the system's processes, read only when the first candidate is found: no window, no snapshot. The
+    /// highest window that is up, or every one for Quit.
     fn find(whose: &Whose, all: bool) -> Vec<Found> {
-        let suspended = suspended_pids();
-        let mut search = Search { whose, found: Vec::new() };
+        let mut search = Search { whose, found: Vec::new(), all, suspended: None };
         unsafe { EnumWindows(Some(each_window), &mut search as *mut Search as LPARAM) };
-        up_windows(search.found, &suspended, all)
+        search.found
     }
 
     /// The App's window highest on the desktop, if one has shown and the App is not suspended.
@@ -710,18 +714,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_parked_window_above_an_awake_one_does_not_hide_the_app() {
-        use win::{up_windows, Found};
+        use win::window_up;
         let suspended = HashMap::from([(10u32, true), (20u32, false)]);
-        let windows = || vec![Found { window: 1 as _, pids: vec![10] }, Found { window: 2 as _, pids: vec![20] }];
-        assert_eq!(
-            up_windows(windows(), &suspended, false).iter().map(|found| found.window).collect::<Vec<_>>(),
-            [2 as _],
-            "the parked window is skipped and the awake one below it is the one found, so the App is running"
-        );
-        assert_eq!(
-            up_windows(windows(), &suspended, true).iter().map(|found| found.window).collect::<Vec<_>>(),
-            [2 as _],
-            "Quit takes only the awake process's windows"
+        assert!(!window_up(&[10], &suspended), "the parked window is skipped, whether one look or Quit asks");
+        assert!(window_up(&[20], &suspended), "the awake window below it is the one found, so the App is running");
+        assert!(
+            window_up(&[10, 20], &suspended),
+            "one awake process behind the window is enough for it to be up, and Quit collects only it"
         );
     }
 }
