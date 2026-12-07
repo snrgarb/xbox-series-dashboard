@@ -97,6 +97,29 @@ fn ending<'a>(has_window: bool, launched: Option<&'a [u32]>) -> Ending<'a> {
     }
 }
 
+/// A parked thread waits, with the reason Suspended (`KTHREAD_STATE` and `KWAIT_REASON`). Windows parks a Store app
+/// it has closed but not ended this way, so every thread of it sits here until it is next started (#352).
+const THREAD_WAITING: u32 = 5;
+const WAIT_REASON_SUSPENDED: u32 = 5;
+
+/// Whether a process is suspended: every thread it has is parked. None when it reports no threads, or is not in the
+/// snapshot at all, which the App's decision counts as awake.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn all_suspended(threads: &[(u32, u32)]) -> Option<bool> {
+    if threads.is_empty() {
+        return None;
+    }
+    Some(threads.iter().all(|&(state, reason)| state == THREAD_WAITING && reason == WAIT_REASON_SUSPENDED))
+}
+
+/// Whether an App is running: it has a window up, and one of the processes behind its windows is not suspended. A
+/// process not found, or one with no threads reported, counts as awake: better to show an App that may have gone
+/// than to hide one that is running (#352).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_running(has_window: bool, processes: &[Option<bool>]) -> bool {
+    has_window && processes.iter().any(|suspended| *suspended != Some(true))
+}
+
 /// How long after its start an App's window is looked for.
 pub const FOLLOW_FOR: Duration = Duration::from_secs(20);
 /// How often it is looked for.
@@ -222,9 +245,19 @@ pub fn window(app: &model::App) -> *mut std::ffi::c_void {
     }
 }
 
-/// The Apps started from the Dashboard whose window is up, by their ids (#345): the Guide lists them as running.
+/// The Apps started from the Dashboard whose window is up, by their ids (#345): the Guide lists them as running. A
+/// window alone is not enough: Windows leaves a closed Store app's frame up, cloaked by the shell and suspended, so
+/// an App also needs a process behind its window that is not suspended (#352).
 pub fn running(apps: &[model::App]) -> Vec<i64> {
-    apps.iter().filter(|app| app.last_opened > 0 && !window(app).is_null()).map(|app| app.id).collect()
+    #[cfg(windows)]
+    {
+        apps.iter().filter(|app| app.last_opened > 0 && win::running(&Whose::of(app))).map(|app| app.id).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = apps;
+        Vec::new()
+    }
 }
 
 /// Asks the App's windows to close, as their close button does (Quit in its menu in the Guide). How many were asked.
@@ -319,6 +352,10 @@ pub fn home_in_front(home: *mut std::ffi::c_void) -> bool {
 #[cfg(windows)]
 mod win {
     use super::Whose;
+    use std::collections::HashMap;
+    use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+    use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+    use windows::Win32::System::WindowsProgramming::{SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
@@ -419,23 +456,49 @@ mod win {
         (family, image)
     }
 
+    /// A window of the App's; the process ids of the App's own behind it were what judged it.
+    pub(super) struct Found {
+        pub(super) window: HWND,
+    }
+
     struct Search<'a> {
         whose: &'a Whose,
-        found: HWND,
-        /// Every one found, for `windows_of`; the search stops at the first otherwise.
-        all: Option<Vec<HWND>>,
-        /// For a child: whether it is the App's.
-        child: bool,
+        found: Vec<Found>,
+        /// Whether Quit asked for every window that is up, not just the highest.
+        all: bool,
+        /// One snapshot of the system's processes, read when the first candidate window is found.
+        suspended: Option<HashMap<u32, bool>>,
+    }
+
+    struct Child<'a> {
+        whose: &'a Whose,
+        pids: Vec<u32>,
     }
 
     unsafe extern "system" fn each_child(child: HWND, lparam: LPARAM) -> i32 {
-        let search = &mut *(lparam as *mut Search);
+        let search = &mut *(lparam as *mut Child);
         let (family, image) = process_of(child);
         if search.whose.is(&family, &image) {
-            search.child = true;
+            let mut pid = 0;
+            GetWindowThreadProcessId(child, &mut pid);
+            search.pids.push(pid);
             return 0;
         }
         1
+    }
+
+    /// The App's own process ids behind `window`: its process if the window is its own, else those of the windows
+    /// under it (a Store app's frame belongs to ApplicationFrameHost, and the app's window is a child of it).
+    unsafe fn owner_pids(window: HWND, whose: &Whose) -> Vec<u32> {
+        let (family, image) = process_of(window);
+        if whose.is(&family, &image) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, &mut pid);
+            return vec![pid];
+        }
+        let mut child = Child { whose, pids: Vec::new() };
+        EnumChildWindows(window, Some(each_child), &mut child as *mut Child as LPARAM);
+        child.pids
     }
 
     unsafe extern "system" fn each_window(window: HWND, lparam: LPARAM) -> i32 {
@@ -445,39 +508,113 @@ mod win {
         }
         let mut cloaked = 0u32;
         DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4);
+        // 2 is the shell's own cloak, which Xbox mode and hidden virtual desktops put on a window that is running
+        // (`launch.rs`'s `may_be_the_games`), so it stays allowed; the App's suspension decides the rest (#352).
         if !matches!(cloaked, 0 | 2) {
             return 1;
         }
-        let (family, image) = process_of(window);
-        // A Store app's frame is ApplicationFrameHost's; the app's own window is a child of it.
-        let mine = search.whose.is(&family, &image) || {
-            search.child = false;
-            EnumChildWindows(window, Some(each_child), lparam);
-            search.child
-        };
-        if mine {
-            search.found = window;
-            if let Some(all) = &mut search.all {
-                all.push(window);
-                return 1;
-            }
-            return 0;
+        let pids = owner_pids(window, search.whose);
+        if pids.is_empty() {
+            return 1;
         }
-        1
+        // Only a window that is the App's costs a system snapshot, and only the first one does: no window, no
+        // snapshot. Each window is judged on its own processes, so a parked one is skipped.
+        let suspended = search.suspended.get_or_insert_with(suspended_pids);
+        if !window_up(&pids, suspended) {
+            return 1;
+        }
+        search.found.push(Found { window });
+        // One look wants the highest window that is up, so nothing below it is asked of; Quit wants every one.
+        if search.all {
+            1
+        } else {
+            0
+        }
     }
 
-    /// The App's window highest on the desktop, if one has shown.
+    /// Whether each process is suspended (every thread it has parked), by pid, from one snapshot of the system's
+    /// processes. A process the snapshot does not report, or reports with no threads, is left out: `is_running`
+    /// counts it awake.
+    fn suspended_pids() -> HashMap<u32, bool> {
+        let mut buffer: Vec<u64> = vec![0; 64 * 1024];
+        let mut needed = 0u32;
+        loop {
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buffer.as_mut_ptr().cast(),
+                    (buffer.len() * std::mem::size_of::<u64>()) as u32,
+                    &mut needed,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                if needed as usize <= buffer.len() * std::mem::size_of::<u64>() {
+                    return HashMap::new();
+                }
+                buffer.resize(needed as usize / std::mem::size_of::<u64>() + 1, 0);
+                continue;
+            }
+            if status.0 < 0 {
+                return HashMap::new();
+            }
+            break;
+        }
+        let mut suspended = HashMap::new();
+        let base = buffer.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+        loop {
+            let entry = unsafe { &*(base.add(offset) as *const SYSTEM_PROCESS_INFORMATION) };
+            let pid = entry.UniqueProcessId.0 as usize as u32;
+            let threads = unsafe {
+                base.add(offset + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>()) as *const SYSTEM_THREAD_INFORMATION
+            };
+            let threads: Vec<(u32, u32)> = (0..entry.NumberOfThreads as usize)
+                .map(|i| unsafe {
+                    let thread = &*threads.add(i);
+                    (thread.ThreadState, thread.WaitReason)
+                })
+                .collect();
+            if let Some(parked) = super::all_suspended(&threads) {
+                suspended.insert(pid, parked);
+            }
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            offset += entry.NextEntryOffset as usize;
+        }
+        suspended
+    }
+
+    /// Whether a window is up: one of the App's own processes behind it is not suspended. So a window of only
+    /// suspended processes is skipped, and a lower, awake window of the App still counts. A process the snapshot does
+    /// not report, or reports with no threads, counts as awake.
+    pub(super) fn window_up(pids: &[u32], suspended: &HashMap<u32, bool>) -> bool {
+        let processes: Vec<Option<bool>> = pids.iter().map(|pid| suspended.get(pid).copied()).collect();
+        super::is_running(true, &processes)
+    }
+
+    /// The App's windows that are up. Each candidate is judged on the App's own processes behind it against one
+    /// snapshot of the system's processes, read only when the first candidate is found: no window, no snapshot. The
+    /// highest window that is up, or every one for Quit.
+    fn find(whose: &Whose, all: bool) -> Vec<Found> {
+        let mut search = Search { whose, found: Vec::new(), all, suspended: None };
+        unsafe { EnumWindows(Some(each_window), &mut search as *mut Search as LPARAM) };
+        search.found
+    }
+
+    /// The App's window highest on the desktop, if one has shown and the App is not suspended.
     pub fn window_of(whose: &Whose) -> Option<HWND> {
-        let mut search = Search { whose, found: std::ptr::null_mut(), all: None, child: false };
-        unsafe { EnumWindows(Some(each_window), &mut search as *mut Search as LPARAM) };
-        (!search.found.is_null()).then_some(search.found)
+        find(whose, false).into_iter().next().map(|found| found.window)
     }
 
-    /// Every window of the App's that is up.
+    /// Every window of the App's that is up, while the App is not suspended.
     pub fn windows_of(whose: &Whose) -> Vec<HWND> {
-        let mut search = Search { whose, found: std::ptr::null_mut(), all: Some(Vec::new()), child: false };
-        unsafe { EnumWindows(Some(each_window), &mut search as *mut Search as LPARAM) };
-        search.all.unwrap_or_default()
+        find(whose, true).into_iter().map(|found| found.window).collect()
+    }
+
+    /// Whether the App is running: a window is up and one of the App's own processes behind it is not suspended.
+    pub fn running(whose: &Whose) -> bool {
+        !find(whose, false).is_empty()
     }
 
     /// Puts the window in front: restored if it was minimised, then given the foreground. Whether it has it.
@@ -538,5 +675,52 @@ mod tests {
         );
         assert_eq!(ending(false, None), Ending::Leave("it was started again: the pending end is cancelled"));
         assert_eq!(ending(false, Some(&[])), Ending::Leave("the Dashboard started no process of it: left running"));
+    }
+
+    #[test]
+    fn a_process_is_suspended_only_when_every_thread_of_it_is_parked() {
+        assert_eq!(all_suspended(&[(THREAD_WAITING, WAIT_REASON_SUSPENDED)]), Some(true));
+        assert_eq!(
+            all_suspended(&[(THREAD_WAITING, WAIT_REASON_SUSPENDED), (THREAD_WAITING, WAIT_REASON_SUSPENDED)]),
+            Some(true),
+            "every thread parked: the Store app Windows closed but did not end"
+        );
+        assert_eq!(
+            all_suspended(&[(THREAD_WAITING, WAIT_REASON_SUSPENDED), (2, 0)]),
+            Some(false),
+            "one running thread is enough for the process to be awake"
+        );
+        assert_eq!(
+            all_suspended(&[(THREAD_WAITING, 4)]),
+            Some(false),
+            "waiting for something other than a suspend is not parked"
+        );
+        assert_eq!(all_suspended(&[]), None, "no threads reported: not known, so the App is kept");
+    }
+
+    #[test]
+    fn a_window_counts_as_running_only_while_a_process_behind_it_is_awake() {
+        // A window the shell has cloaked (value 2, `each_window` keeps it) is a window like any other here.
+        assert!(is_running(true, &[Some(false)]), "a shell-cloaked window of an awake process is running");
+        assert!(!is_running(true, &[Some(true)]), "the same window of a fully suspended process is not");
+        assert!(
+            is_running(true, &[Some(true), Some(false)]),
+            "one awake process behind the window is enough for it to be up"
+        );
+        assert!(is_running(true, &[None]), "a process missing from the snapshot is treated as awake");
+        assert!(!is_running(false, &[Some(false)]), "no window at all: not running, whatever its processes do");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_parked_window_above_an_awake_one_does_not_hide_the_app() {
+        use win::window_up;
+        let suspended = HashMap::from([(10u32, true), (20u32, false)]);
+        assert!(!window_up(&[10], &suspended), "the parked window is skipped, whether one look or Quit asks");
+        assert!(window_up(&[20], &suspended), "the awake window below it is the one found, so the App is running");
+        assert!(
+            window_up(&[10, 20], &suspended),
+            "one awake process behind the window is enough for it to be up, and Quit collects only it"
+        );
     }
 }
