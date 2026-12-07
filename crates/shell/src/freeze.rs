@@ -13,17 +13,31 @@
 //! when the Dashboard next starts is resumed then.
 //!
 //! What is Windows' is behind `Processes`, so the rest is tested anywhere.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The record's file, in the data folder.
 pub const RECORD: &str = "frozen-game.txt";
 
-/// A running process: its id, its program's name, and the program's path where Windows gives it.
+/// A running process: its id, the id of the process that started it, its program's name, and the program's path and
+/// start time where Windows gives them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Process {
     pub id: u32,
+    /// Its parent's id as Toolhelp has it (`th32ParentProcessID`), which may by now name another process.
+    pub parent: u32,
     pub name: String,
     pub path: Option<String>,
+    /// When it started, as a FILETIME's count; None where Windows won't say.
+    pub started: Option<u64>,
+}
+
+/// A process the Dashboard itself started (its program run), and when it started: the root of a game that a launcher
+/// hands off to a program outside its install folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Root {
+    pub id: u32,
+    pub started: u64,
 }
 
 /// What came of suspending or resuming a process.
@@ -127,30 +141,106 @@ pub(crate) fn prefixes_here(dir: &str) -> Vec<String> {
     prefixes(dir, std::fs::canonicalize(dir).ok().map(|real| real.to_string_lossy().into_owned()))
 }
 
-/// Whether a folder is a drive's root or a share's, under which every program on it would be.
-/// The game's processes still running on this machine: those whose program is under one of `prefixes`, without the
-/// Dashboard's own, as "name (id)". Asked when the game has no window left, to tell a game that has gone from one
-/// between windows or handing off to another of its programs.
+/// The pids of the game's processes on this machine: those a program of which is under one of `prefixes`, the roots
+/// the Dashboard started, and every descendant of either. Asked to tell the game's windows and processes from
+/// another's, and to end or freeze them: a game added by hand may hand off to a launcher outside its folder.
 #[cfg(windows)]
-pub(crate) fn running_under(prefixes: &[String]) -> Vec<String> {
-    under(&*system(), prefixes)
+pub(crate) fn game_pids_here(prefixes: &[String], roots: &[Root]) -> BTreeSet<u32> {
+    game_pids(&*system(), prefixes, roots)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn under(system: &dyn Processes, prefixes: &[String]) -> Vec<String> {
+/// The game's processes on this machine, as "name (id)": asked to tell it still running when it has no window.
+#[cfg(windows)]
+pub(crate) fn game_processes_here(prefixes: &[String], roots: &[Root]) -> Vec<Process> {
+    game_processes(&*system(), prefixes, roots)
+}
+
+/// The start of a process the Dashboard started, read at once so that a later process given the same id is told from
+/// it: None where Windows won't say.
+#[cfg(windows)]
+pub(crate) fn root_of(id: u32) -> Option<Root> {
+    system().start_time(id).ok().filter(|&started| started != 0).map(|started| Root { id, started })
+}
+
+/// The game's pids, given the processes: those whose program is under one of `prefixes`, the roots the Dashboard
+/// started (each matching the id and the start time it was recorded with), and every descendant of either.
+///
+/// A child belongs to its parent only while the parent is still the process that started it: the parent's start time
+/// must be known and not later than the child's. A pid reused after the parent died therefore adopts no stranger, and
+/// an unknown start time on either side means the link is not taken. Never this process, pid 0, or a process of
+/// Windows' (its program under the Windows folder, or a path that can't be read), though such a process may sit
+/// between two of the game's: a launcher's `cmd.exe` starts the game, and still starts it.
+fn game_pids(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> BTreeSet<u32> {
+    let processes = system.list();
     let own = system.own_id();
-    system
-        .list()
-        .into_iter()
-        .filter(|process| process.id != own && process.id != 0)
-        .filter(|process| {
-            let path = process.path.as_deref().map(normal);
-            path.is_some_and(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)))
+    let windows = prefix(&system.windows_dir());
+    let under = |process: &Process| {
+        process.path.as_deref().map(normal).is_some_and(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)))
+    };
+    let started_by_us =
+        |process: &Process| roots.iter().any(|root| root.id == process.id && process.started == Some(root.started));
+    let mut game: BTreeSet<u32> = processes
+        .iter()
+        .filter(|process| process.id != own && process.id != 0 && (under(process) || started_by_us(process)))
+        .map(|process| process.id)
+        .collect();
+    // Descendants, a round at a time, since a child may be listed before its parent.
+    loop {
+        let mut added = false;
+        for process in &processes {
+            if game.contains(&process.id) || !game.contains(&process.parent) {
+                continue;
+            }
+            let Some(started) = process.started else { continue };
+            let Some(parent) = processes.iter().find(|parent| parent.id == process.parent) else { continue };
+            let Some(parent_started) = parent.started else { continue };
+            if parent_started <= started {
+                game.insert(process.id);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    // Only what the Dashboard may touch: never Windows' own, nor a process whose program can't be read.
+    game.retain(|id| {
+        processes.iter().find(|process| process.id == *id).is_some_and(|process| {
+            process.id != own
+                && process.id != 0
+                && process.path.as_deref().map(normal).is_some_and(|path| !path.starts_with(&windows))
         })
+    });
+    game
+}
+
+/// The game's processes still running on this machine, as "name (id)": those under one of `prefixes`, the roots the
+/// Dashboard started and their descendants. Asked when the game has no window left, to tell a game that has gone
+/// from one between windows or handing off to another of its programs.
+#[cfg(windows)]
+pub(crate) fn running_under(prefixes: &[String], roots: &[Root]) -> Vec<String> {
+    running(&*system(), prefixes, roots)
+}
+
+/// The game's processes on this machine: those under one of `prefixes`, the roots the Dashboard started, and their
+/// descendants.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn game_processes(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> Vec<Process> {
+    let game = game_pids(system, prefixes, roots);
+    system.list().into_iter().filter(|process| game.contains(&process.id)).collect()
+}
+
+/// The game's processes still running on this machine, as "name (id)". Asked when the game has no window left, to
+/// tell a game that has gone from one between windows or handing off to another of its programs.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn running(system: &dyn Processes, prefixes: &[String], roots: &[Root]) -> Vec<String> {
+    game_processes(system, prefixes, roots)
+        .into_iter()
         .map(|process| format!("{} ({})", process.name, process.id))
         .collect()
 }
 
+/// Whether a folder is a drive's root or a share's, under which every program on it would be.
 fn is_root(dir: &str) -> bool {
     let dir = normal(dir);
     let dir = dir.trim_end_matches('\\');
@@ -185,10 +275,11 @@ impl Freezer {
         self.frozen.is_some()
     }
 
-    /// Suspends the processes of programs under `dir`, the game's install folder, and the process `window_owner`,
-    /// the one that owns the game's window, until `thaw`. Does nothing while a freeze is in effect. A process
-    /// Windows won't let us suspend, or one that ends meanwhile, is left out and said.
-    pub fn freeze(&mut self, dir: &str, window_owner: Option<u32>) {
+    /// Suspends the processes of programs under `dir`, the game's install folder, the process `window_owner`, the one
+    /// that owns the game's window, and the `roots` the Dashboard started with their descendants, until `thaw`. Does
+    /// nothing while a freeze is in effect. A process Windows won't let us suspend, or one that ends meanwhile, is
+    /// left out and said.
+    pub fn freeze(&mut self, dir: &str, window_owner: Option<u32>, roots: &[Root]) {
         if self.frozen.is_some() {
             return;
         }
@@ -201,7 +292,7 @@ impl Freezer {
         }
         // Each one's start time is read first, so the record tells it from a later process given the same id.
         let mut found = Vec::new();
-        for process in self.candidates(dir, window_owner) {
+        for process in self.candidates(dir, window_owner, roots) {
             match self.system.start_time(process.id) {
                 Ok(started) => found.push(Frozen { id: process.id, started, name: process.name }),
                 Err(error) => log(&format!(
@@ -271,24 +362,24 @@ impl Freezer {
         self.delete();
     }
 
-    /// The processes to freeze: those of programs under the folder and the window's owner, without this process,
-    /// Windows' own and any whose program can't be told.
-    fn candidates(&self, dir: &str, window_owner: Option<u32>) -> Vec<Process> {
+    /// The processes to freeze: the game's (`game_pids`: programs under the folder, the roots the Dashboard started
+    /// and their descendants) and the window's owner, without this process, Windows' own and any whose program can't
+    /// be told.
+    fn candidates(&self, dir: &str, window_owner: Option<u32>, roots: &[Root]) -> Vec<Process> {
         let prefixes = prefixes(dir, self.system.final_path(dir));
         let windows = prefix(&self.system.windows_dir());
         let own = self.system.own_id();
+        let game = game_pids(&*self.system, &prefixes, roots);
         let mut found = Vec::new();
         for process in self.system.list() {
             if process.id == own || process.id == 0 {
                 continue;
             }
-            let path = process.path.as_deref().map(normal);
-            let under = path.as_ref().is_some_and(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)));
-            if !under && Some(process.id) != window_owner {
+            if !game.contains(&process.id) && Some(process.id) != window_owner {
                 continue;
             }
             // Explorer, or a host that owns a store game's window: freezing one would freeze Windows.
-            if path.is_none_or(|path| path.starts_with(&windows)) {
+            if process.path.as_deref().map(normal).is_none_or(|path| path.starts_with(&windows)) {
                 log(&format!(
                     "not freezing {} ({}), a process of Windows' or one that can't be read",
                     process.name, process.id
@@ -413,17 +504,19 @@ mod win {
 
     pub struct Windows;
 
-    /// A process's program's path.
-    unsafe fn path_of(id: u32) -> Option<String> {
+    /// A process's program's path and start time, opening it once: None where Windows gives neither.
+    unsafe fn info_of(id: u32) -> (Option<String>, Option<u64>) {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
         if process.is_null() {
-            return None;
+            return (None, None);
         }
         let mut path = [0u16; 1024];
         let mut len = path.len() as u32;
         let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        let path = (ok != 0).then(|| String::from_utf16_lossy(&path[..len as usize]));
+        let since = started(process);
         CloseHandle(process);
-        (ok != 0).then(|| String::from_utf16_lossy(&path[..len as usize]))
+        (path, (since != 0).then_some(since))
     }
 
     /// When the process behind a handle started, as a FILETIME's count; 0 when Windows won't say.
@@ -482,7 +575,14 @@ mod win {
                     let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                     let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
-                    found.push(Process { id: entry.th32ProcessID, name, path: path_of(entry.th32ProcessID) });
+                    let (path, started) = info_of(entry.th32ProcessID);
+                    found.push(Process {
+                        id: entry.th32ProcessID,
+                        parent: entry.th32ParentProcessID,
+                        name,
+                        path,
+                        started,
+                    });
                     more = Process32NextW(snapshot, &mut entry);
                 }
                 CloseHandle(snapshot);
@@ -542,10 +642,15 @@ mod tests {
 
     impl Fake {
         fn run(&self, id: u32, path: &str) {
+            self.spawn(id, 0, path, 1000 + id as u64);
+        }
+
+        /// A process started by `parent` that many filetime ticks in, its start time known as Windows gives it.
+        fn spawn(&self, id: u32, parent: u32, path: &str, started: u64) {
             let name = path.rsplit('\\').next().unwrap().trim_end_matches(".exe").to_string();
             let mut machine = self.0.borrow_mut();
-            machine.processes.push(Process { id, name, path: Some(path.to_string()) });
-            machine.started.insert(id, 1000 + id as u64);
+            machine.processes.push(Process { id, parent, name, path: Some(path.to_string()), started: Some(started) });
+            machine.started.insert(id, started);
         }
 
         fn suspended(&self) -> Vec<u32> {
@@ -616,7 +721,13 @@ mod tests {
         fake.run(10, "c:\\steam\\steamapps\\common\\Brass Meridian\\game.exe");
         fake.run(11, "C:\\Steam\\steamapps\\common\\Brass Meridian\\bin\\helper.exe");
         fake.run(20, "C:\\Steam\\steamapps\\common\\Brass Meridian 2\\game.exe");
-        fake.0.borrow_mut().processes.push(Process { id: 30, name: "secret".into(), path: None });
+        fake.0.borrow_mut().processes.push(Process {
+            id: 30,
+            parent: 0,
+            name: "secret".into(),
+            path: None,
+            started: None,
+        });
         let freezer = Freezer::with(Box::new(fake.clone()), Some(data));
         (fake, freezer)
     }
@@ -626,9 +737,65 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (fake, _) = machine(data.path());
         let prefixes = prefixes(GAME_DIR, None);
-        assert_eq!(under(&fake, &prefixes), ["game (10)", "helper (11)"]);
+        assert_eq!(running(&fake, &prefixes, &[]), ["game (10)", "helper (11)"]);
         fake.0.borrow_mut().processes.retain(|process| process.id != 10 && process.id != 11);
-        assert!(under(&fake, &prefixes).is_empty(), "the game has gone");
+        assert!(running(&fake, &prefixes, &[]).is_empty(), "the game has gone");
+    }
+
+    #[test]
+    fn everything_in_the_folder_is_the_games_as_before() {
+        let data = tempfile::tempdir().unwrap();
+        let (fake, _) = machine(data.path());
+        let game: Vec<u32> = game_pids(&fake, &prefixes(GAME_DIR, None), &[]).into_iter().collect();
+        assert_eq!(game, [10, 11], "the game and its helper, not the other game nor a process that can't be read");
+    }
+
+    #[test]
+    fn a_child_of_the_started_program_counts_even_outside_the_folder() {
+        let fake = Fake::default();
+        // The Dashboard starts a .cmd, which starts a launcher, which starts the game outside the install folder.
+        fake.spawn(100, 0, "C:\\Windows\\System32\\cmd.exe", 500);
+        fake.spawn(101, 100, "C:\\MK8-online\\target\\release\\Launcher.exe", 600);
+        fake.spawn(102, 101, "C:\\MK8-online\\local\\builds\\abc\\mk8drecomp.exe", 700);
+        fake.spawn(200, 0, "C:\\Elsewhere\\other.exe", 800);
+        let game = game_pids(&fake, &prefixes(GAME_DIR, None), &[Root { id: 100, started: 500 }]);
+        assert!(game.contains(&101), "the launcher outside the folder is the game's");
+        assert!(game.contains(&102), "and its child, the game's window owner");
+        assert!(!game.contains(&100), "cmd.exe is Windows', never the Dashboard's to end or freeze");
+        assert!(!game.contains(&200), "a process outside the folder that descends from none of the game's is not");
+    }
+
+    #[test]
+    fn a_pid_reused_after_the_parent_died_adopts_no_stranger() {
+        let fake = Fake::default();
+        // The process that started 201 is gone; another now has its id, and started after 201 did.
+        fake.spawn(200, 0, "C:\\Launcher\\Launcher.exe", 900);
+        fake.spawn(201, 200, "C:\\Elsewhere\\game.exe", 800);
+        let game = game_pids(&fake, &prefixes(GAME_DIR, None), &[Root { id: 200, started: 900 }]);
+        assert!(game.contains(&200), "the root is the Dashboard's own start");
+        assert!(!game.contains(&201), "a parent that started after its child is not that child's parent");
+    }
+
+    #[test]
+    fn an_unknown_start_time_breaks_the_link() {
+        let fake = Fake::default();
+        fake.spawn(100, 0, "C:\\Windows\\System32\\cmd.exe", 500);
+        fake.spawn(101, 100, "C:\\Launcher\\Launcher.exe", 600);
+        fake.0.borrow_mut().processes.iter_mut().find(|process| process.id == 101).unwrap().started = None;
+        let game = game_pids(&fake, &prefixes(GAME_DIR, None), &[Root { id: 100, started: 500 }]);
+        assert!(!game.contains(&101), "a child whose start time is unknown is not counted");
+    }
+
+    #[test]
+    fn a_started_programs_descendants_freeze_too() {
+        let data = tempfile::tempdir().unwrap();
+        let (fake, mut freezer) = machine(data.path());
+        fake.spawn(100, 0, "C:\\Windows\\System32\\cmd.exe", 500);
+        fake.spawn(101, 100, "C:\\MK8-online\\target\\release\\Launcher.exe", 600);
+        fake.spawn(102, 101, "C:\\MK8-online\\local\\builds\\abc\\mk8drecomp.exe", 700);
+        freezer.freeze(GAME_DIR, None, &[Root { id: 100, started: 500 }]);
+        assert_eq!(fake.suspended(), [10, 11, 101, 102]);
+        freezer.thaw();
     }
 
     #[test]
@@ -638,14 +805,14 @@ mod tests {
         let record = data.path().join(RECORD);
         assert!(!freezer.is_frozen());
 
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert!(freezer.is_frozen());
         assert_eq!(fake.suspended(), [10, 11], "the game and its helper, and no other game");
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "10 1010 game\n11 1011 helper\n");
         assert_eq!(fake.0.borrow().recorded, [true, true], "the record is written before anything is suspended");
 
         // Once per freeze: a second call suspends nothing again.
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert_eq!(fake.0.borrow().suspended[&10], 1);
 
         freezer.thaw();
@@ -662,13 +829,13 @@ mod tests {
         // A game whose window belongs to a program outside its folder, as a launcher's does.
         let (fake, mut freezer) = machine(data.path());
         fake.run(40, "D:\\Launcher\\launcher.exe");
-        freezer.freeze(GAME_DIR, Some(40));
+        freezer.freeze(GAME_DIR, Some(40), &[]);
         assert_eq!(fake.suspended(), [10, 11, 40]);
         freezer.thaw();
 
         // A store game's window, owned by a host of Windows': never frozen. Nor a process that can't be read.
         for owner in [2, 30, 1] {
-            freezer.freeze(GAME_DIR, Some(owner));
+            freezer.freeze(GAME_DIR, Some(owner), &[]);
             assert_eq!(fake.suspended(), [10, 11], "window owned by {owner}");
             freezer.thaw();
         }
@@ -680,13 +847,13 @@ mod tests {
         let (fake, mut freezer) = machine(data.path());
         fake.0.borrow_mut().final_path = Some("\\\\?\\E:\\Games\\Brass Meridian".into());
         fake.run(50, "E:\\Games\\Brass Meridian\\game.exe");
-        freezer.freeze(GAME_DIR, None);
+        freezer.freeze(GAME_DIR, None, &[]);
         assert_eq!(fake.suspended(), [10, 11, 50]);
         freezer.thaw();
 
         // A junction that comes to a drive's root is followed nowhere.
         fake.0.borrow_mut().final_path = Some("\\\\?\\E:\\".into());
-        freezer.freeze(GAME_DIR, None);
+        freezer.freeze(GAME_DIR, None, &[]);
         assert_eq!(fake.suspended(), [10, 11]);
     }
 
@@ -695,7 +862,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (fake, mut freezer) = machine(data.path());
         for root in ["C:\\", "c:", "C:/", "\\\\server\\share\\", ""] {
-            freezer.freeze(root, Some(10));
+            freezer.freeze(root, Some(10), &[]);
             assert!(freezer.is_frozen(), "a freeze that froze none is still one");
             assert_eq!(fake.suspended(), [0u32; 0], "{root}");
             freezer.thaw();
@@ -709,14 +876,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (fake, mut freezer) = machine(data.path());
         fake.0.borrow_mut().guarded = vec![10];
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert_eq!(fake.suspended(), [11]);
         assert_eq!(std::fs::read_to_string(data.path().join(RECORD)).unwrap(), "11 1011 helper\n");
         freezer.thaw();
 
         // An elevated game with nothing else: nothing frozen, and no record left.
         fake.0.borrow_mut().guarded = vec![10, 11];
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert_eq!(fake.suspended(), [0u32; 0]);
         assert!(freezer.is_frozen());
         assert!(!data.path().join(RECORD).exists());
@@ -726,7 +893,7 @@ mod tests {
         // the record is left with what was frozen.
         fake.0.borrow_mut().guarded = vec![];
         fake.0.borrow_mut().refusing = vec![10];
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert_eq!(fake.suspended(), [11]);
         assert_eq!(std::fs::read_to_string(data.path().join(RECORD)).unwrap(), "11 1011 helper\n");
         freezer.thaw();
@@ -737,7 +904,7 @@ mod tests {
     fn what_a_dashboard_that_stopped_left_frozen_thaws_at_the_next_start() {
         let data = tempfile::tempdir().unwrap();
         let (fake, mut freezer) = machine(data.path());
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         // Killed: no thaw, no drop.
         std::mem::forget(freezer);
         assert_eq!(fake.suspended(), [10, 11]);
@@ -760,7 +927,7 @@ mod tests {
     fn leaving_in_order_thaws_the_game() {
         let data = tempfile::tempdir().unwrap();
         let (fake, mut freezer) = machine(data.path());
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         drop(freezer);
         assert_eq!(fake.suspended(), [0u32; 0]);
         assert!(!data.path().join(RECORD).exists());
@@ -771,7 +938,7 @@ mod tests {
         let fake = Fake::default();
         fake.run(10, "C:\\Steam\\steamapps\\common\\Brass Meridian\\game.exe");
         let mut freezer = Freezer::with(Box::new(fake.clone()), None);
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert_eq!(fake.suspended(), [0u32; 0]);
 
         // Nor where the record can't be written: its folder is a file.
@@ -779,7 +946,7 @@ mod tests {
         let file = data.path().join("a-file");
         std::fs::write(&file, b"").unwrap();
         let mut freezer = Freezer::with(Box::new(fake.clone()), Some(&file));
-        freezer.freeze(GAME_DIR, Some(10));
+        freezer.freeze(GAME_DIR, Some(10), &[]);
         assert_eq!(fake.suspended(), [0u32; 0]);
     }
 

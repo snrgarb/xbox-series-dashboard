@@ -11,8 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use model::{Game, Source};
+use model::{Game, Source, Start};
 
+use crate::freeze::Root;
 use crate::store::Addresses;
 use crate::{Freezer, Overlay};
 
@@ -110,8 +111,9 @@ mod tests {
 
 #[cfg(windows)]
 mod win {
-    use super::{c_void, Addresses, Arc, Duration, Freezer, Game, Overlay, Path, Source, Step};
+    use super::{c_void, Addresses, Arc, Duration, Freezer, Game, Overlay, Path, Root, Source, Start, Step};
     use crate::take_foreground;
+    use model::{Agreement, KeptInFront, Reply, Stop};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -139,6 +141,51 @@ mod win {
     /// The game's own window covers at least this much of the screen; a launcher's or a splash doesn't.
     const GAME_COVERS: f64 = 0.6;
 
+    /// The opener a launch gives its source, which keeps the pids Windows names for a program it runs: a game added
+    /// by hand is started as a program, and its launcher may hand off to a program outside the game's folder. An
+    /// address (`steam://…`) is opened as before, and gives no pid.
+    struct Recording<'a> {
+        open: &'a mut dyn Addresses,
+        pids: Vec<u32>,
+    }
+
+    impl Addresses for Recording<'_> {
+        fn open(&mut self, start: &Start) -> Result<(), String> {
+            if matches!(start, Start::Program { .. }) {
+                self.pids.extend(self.open.start(start)?);
+                Ok(())
+            } else {
+                self.open.open(start)
+            }
+        }
+
+        fn start(&mut self, start: &Start) -> Result<Vec<u32>, String> {
+            let pids = self.open.start(start)?;
+            self.pids.extend(pids.iter().copied());
+            Ok(pids)
+        }
+
+        fn detached(&self) -> Option<Box<dyn Addresses + Send>> {
+            self.open.detached()
+        }
+
+        fn front(&mut self) {
+            self.open.front();
+        }
+
+        fn keep_front(&mut self, client: &Path, what: &str) -> Option<KeptInFront> {
+            self.open.keep_front(client, what)
+        }
+
+        fn agreement(&mut self, game: &Game, agreement: &Agreement) -> Reply {
+            self.open.agreement(game, agreement)
+        }
+
+        fn stopped(&mut self, game: &Game, stop: &Stop) {
+            self.open.stopped(game, stop);
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum State {
         /// Asked of its store. The Launch screen is over whatever the store and the game put up; Home's window is
@@ -160,6 +207,9 @@ mod win {
         /// What a program's path begins with when it is the game's: the folder, and where it really is when the
         /// folder is a link (`freeze::prefixes`).
         prefixes: Vec<String>,
+        /// The processes the Dashboard started for the game, each with its start time: the game's roots when its
+        /// launcher hands off to a program outside the folder (`freeze::Root`).
+        roots: Vec<Root>,
         /// Home's window.
         home: HWND,
         state: State,
@@ -240,10 +290,14 @@ mod win {
                 dir.push('\\');
             }
             // Home has the foreground, and with it the right to let the store and the game take it.
-            if let Err(why) = source.launch(game, &start, addresses) {
+            // The pids Windows names as started are kept, so the game can be told by its program's descendants when
+            // its launcher hands off to a program outside its folder (`freeze::Root`).
+            let mut recording = Recording { open: addresses, pids: Vec::new() };
+            if let Err(why) = source.launch(game, &start, &mut recording) {
                 eprintln!("launch: {} didn't take {start} ({why})", source.name());
                 return None;
             }
+            let roots: Vec<Root> = recording.pids.iter().filter_map(|&id| crate::freeze::root_of(id)).collect();
             let screen = if launch_screen { "Launch screen up" } else { "no Overlay, so no Launch screen" };
             log(&format!("{} ({}) asked of {}, {screen}", game.name, game.source_id, source.name()));
             let now = Instant::now();
@@ -251,6 +305,7 @@ mod win {
                 playing: game.clone(),
                 source,
                 prefixes: crate::freeze::prefixes_here(&dir),
+                roots,
                 dir,
                 home,
                 state: State::Starting,
@@ -293,7 +348,7 @@ mod win {
             }
             self.next_look = now + LOOK_EVERY;
             let since_last = now - std::mem::replace(&mut self.looked, now);
-            let look = look(&self.prefixes, self.home);
+            let look = look(&self.prefixes, &self.roots, self.home);
             let running = self.source.running(&self.playing);
             self.seen |= running || look.any;
             self.game = look.largest;
@@ -341,7 +396,7 @@ mod win {
                     // A process of a program in the game's folder with no window yet (Battle.net's games start a
                     // small switcher, `Base.exe`, which starts the game itself: #172) is the game on its way.
                     if !self.seen {
-                        let under = crate::freeze::running_under(&self.prefixes);
+                        let under = crate::freeze::running_under(&self.prefixes, &self.roots);
                         if !under.is_empty() {
                             log(&format!("no window of the game's yet, its processes running: {}", under.join(", ")));
                             self.seen = true;
@@ -381,7 +436,7 @@ mod win {
         /// saying it runs (Steam's `Running`) is a store that has not seen it go yet, or a launcher outside the
         /// game's folder starting it again. Home's window, the backdrop, holds meanwhile.
         fn gone(&mut self, now: Instant, running: bool, overlay: Option<&Overlay>) -> Step {
-            let left = crate::freeze::running_under(&self.prefixes);
+            let left = crate::freeze::running_under(&self.prefixes, &self.roots);
             if !left.is_empty() {
                 if left != self.left {
                     log(&format!("no window of the game's, its processes still running: {}", left.join(", ")));
@@ -611,9 +666,9 @@ mod win {
             }
         }
 
-        /// Holds the game still under the Guide: every process of a program in its folder, and the one that owns
-        /// its window, until `freezer` thaws them. Not a game that is quitting. Does nothing while it is frozen
-        /// already.
+        /// Holds the game still under the Guide: every process of a program in its folder, the one that owns its
+        /// window, and the descendants of the program the Dashboard started, until `freezer` thaws them. Not a game
+        /// that is quitting. Does nothing while it is frozen already.
         pub fn freeze(&self, freezer: &mut Freezer) {
             if self.quitting || freezer.is_frozen() {
                 return;
@@ -622,7 +677,7 @@ mod win {
             if let Some(game) = self.game {
                 unsafe { GetWindowThreadProcessId(game, &mut owner) };
             }
-            freezer.freeze(&self.dir, Some(owner).filter(|&owner| owner != 0));
+            freezer.freeze(&self.dir, Some(owner).filter(|&owner| owner != 0), &self.roots);
         }
 
         /// Asks the game to close, as its window's close button would. A frozen game can't answer: it is thawed
@@ -647,26 +702,50 @@ mod win {
         }
 
         /// Ends the program that owns the game's window, as the Bundle does (Win32WindowSystem.ForceKill): the
-        /// game did not close when asked. False when there is no window, and so nothing to end.
+        /// game did not close when asked. With no window to rely on, ends the game's processes instead: those of
+        /// programs under its folder and the descendants of the program the Dashboard started, so a launcher that
+        /// started the game from another folder is ended too. False only when there is no window and no process.
         pub fn force_quit(&mut self, freezer: &mut Freezer) -> bool {
             freezer.thaw();
-            let Some(game) = self.game.filter(|&game| unsafe { IsWindow(game) } != 0) else {
-                log("force quit: the game has no window, so nothing to end");
-                return false;
-            };
-            let mut owner = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(game, &mut owner);
-                let process = OpenProcess(PROCESS_TERMINATE, 0, owner);
-                if process.is_null() {
-                    // Gone already, or elevated beyond reach.
-                    log(&format!("force quit: process {owner} could not be opened to end it"));
-                    return true;
+            if let Some(game) = self.game.filter(|&game| unsafe { IsWindow(game) } != 0) {
+                let mut owner = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(game, &mut owner);
+                    let process = OpenProcess(PROCESS_TERMINATE, 0, owner);
+                    if process.is_null() {
+                        // Gone already, or elevated beyond reach.
+                        log(&format!("force quit: process {owner} could not be opened to end it"));
+                        return true;
+                    }
+                    let ended = TerminateProcess(process, 1) != 0;
+                    CloseHandle(process);
+                    log(&format!("force quit: process {owner} ended: {ended}"));
                 }
-                let ended = TerminateProcess(process, 1) != 0;
-                CloseHandle(process);
-                log(&format!("force quit: process {owner} ended: {ended}"));
+                return true;
             }
+            let game = crate::freeze::game_processes_here(&self.prefixes, &self.roots);
+            if game.is_empty() {
+                log("force quit: the game has no window and no process to end");
+                return false;
+            }
+            let mut ended = Vec::new();
+            for process in game {
+                unsafe {
+                    let handle = OpenProcess(PROCESS_TERMINATE, 0, process.id);
+                    if handle.is_null() {
+                        log(&format!("force quit: {} ({}) could not be opened to end it", process.name, process.id));
+                        continue;
+                    }
+                    let ok = TerminateProcess(handle, 1) != 0;
+                    CloseHandle(handle);
+                    if ok {
+                        ended.push(format!("{} ({})", process.name, process.id));
+                    } else {
+                        log(&format!("force quit: {} ({}) did not end", process.name, process.id));
+                    }
+                }
+            }
+            log(&format!("force quit: the game has no window, ended {}", ended.join(", ")));
             true
         }
 
@@ -812,7 +891,7 @@ mod win {
     struct Look {
         /// A window of the game's that covers the screen.
         game: Option<HWND>,
-        /// Any visible window of a program in the game's folder.
+        /// Any visible window of the game's.
         any: bool,
         /// The largest of them.
         largest: Option<HWND>,
@@ -823,18 +902,22 @@ mod win {
 
     struct Search<'a> {
         prefixes: &'a [String],
+        /// The pids of the game's processes, looked up once before the windows are: those under the folder and the
+        /// descendants of the program the Dashboard started.
+        pids: std::collections::BTreeSet<u32>,
         screen: f64,
         best: f64,
         largest: f64,
         look: Look,
     }
 
-    /// The visible windows of programs that live in the game's folder. `home` is the size of the screen.
-    fn look(prefixes: &[String], home: HWND) -> Look {
+    /// The visible windows of the game's processes. `home` is the size of the screen.
+    fn look(prefixes: &[String], roots: &[Root], home: HWND) -> Look {
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetWindowRect(home, &mut rect) };
         let screen = ((rect.right - rect.left) as f64 * (rect.bottom - rect.top) as f64).max(1.0);
-        let mut search = Search { prefixes, screen, best: 0.0, largest: 0.0, look: Look::default() };
+        let pids = crate::freeze::game_pids_here(prefixes, roots);
+        let mut search = Search { prefixes, pids, screen, best: 0.0, largest: 0.0, look: Look::default() };
         unsafe { EnumWindows(Some(each), &mut search as *mut Search as LPARAM) };
         search.look
     }
@@ -851,17 +934,21 @@ mod win {
         if !super::may_be_the_games(cloaked) || pid == 0 || pid == std::process::id() {
             return 1;
         }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return 1;
-        }
-        let mut path = [0u16; 1024];
-        let mut len = path.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
-        if ok == 0 || !search.prefixes.iter().any(|prefix| path.starts_with(prefix.as_str())) {
-            return 1;
+        // A pid in the set is the game's already. Otherwise its program's path is the other way in: under the
+        // folder, which the set is made of too, but read here in case the process list could not see it.
+        if !search.pids.contains(&pid) {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return 1;
+            }
+            let mut path = [0u16; 1024];
+            let mut len = path.len() as u32;
+            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
+            if ok == 0 || !search.prefixes.iter().any(|prefix| path.starts_with(prefix.as_str())) {
+                return 1;
+            }
         }
         search.look.any = true;
         let mut rect: RECT = std::mem::zeroed();
