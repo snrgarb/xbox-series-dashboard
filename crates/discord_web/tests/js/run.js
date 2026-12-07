@@ -18,7 +18,8 @@ async function waitFor(what, predicate, timeoutMs) {
   const cap = timeoutMs || 5000;
   const start = Date.now();
   for (;;) {
-    const v = predicate();
+    let v;
+    try { v = predicate(); } catch (e) { throw new Error("while waiting for " + what + ": " + (e && e.stack || e)); }
     if (v) return v;
     if (Date.now() - start >= cap) throw new Error("timed out after " + cap + " ms waiting for " + what);
     await sleep(10);
@@ -793,7 +794,10 @@ const F1 = "100000000000000001", F2 = "100000000000000002", GROUP = "10000000000
     await waitFor("health", () => p.last("health"));
     p.win.__xsdDirect.join({ seq: 1, channel: LOUNGE, ring: false });
     await waitDone(p, 1);
-    await waitFor("the joined call", () => { const x = p.last("voice"); return x && x.channel === LOUNGE; });
+    // The joined state complete (rtc/people too), then a quiet window so the join's own trailing voice push cannot be
+    // counted as the speaking push.
+    await waitFor("the joined call", () => { const x = p.last("voice"); return x && x.channel === LOUNGE && x.in && x.rtc && x; });
+    await sleep(FAST.voiceWindow);
     const before = p.all("voice").length;
     // All 14 changes happen in one synchronous turn, so they fall in one coalescing window whatever the machine does.
     for (let i = 0; i < 14; i++) p.world.voiceSpeak(ANA, i % 2 === 0);
