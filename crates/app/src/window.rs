@@ -60,6 +60,11 @@ const SLOW_FRAME_REST: u32 = 3;
 /// How long Home's window is kept waiting, at most, by a Toast on a slow renderer.
 const HOME_HELD: Duration = Duration::from_millis(1500);
 
+/// How often Home's window presents when it is not in front but is not covered either: once every 1/30 s, so that
+/// the TV never sits at its VRR floor between animations. In front it presents at the display's rate instead, and
+/// covered it does not present at all.
+const STEADY: Duration = Duration::from_millis(33);
+
 /// The seconds since the Dashboard was last told the time, which it is being told now.
 fn told(last: &mut Instant) -> f32 {
     let now = Instant::now();
@@ -149,6 +154,23 @@ struct App {
     last_frame: Instant,
     /// A frame is wanted whatever else: the first, or after a resize.
     stale: bool,
+    /// Home's window is in front, not behind another window: tracked from `Focused`, and read from the window once it
+    /// is made (winit does not always send `Focused`).
+    foreground: bool,
+    /// Home's window is occluded (`Occluded`): nothing it draws is seen, so it does not present, not even the steady
+    /// rate.
+    occluded: bool,
+    /// The swap chain would not give a frame (`Timeout`/`Occluded`): the steady rate tries again only after [`STEADY`],
+    /// so the loop cannot spin waiting for one it will not get even if no `Occluded` event ever comes.
+    surface_blocked: bool,
+    /// `--no-steady`: Home's window presents only as something changes, as it did before the steady rate.
+    steady: bool,
+    /// The reasons the last turn's redraw asked for, carried so that `RedrawRequested` can tell the steady rate's
+    /// frame from a real one itself (#99): input was handled, the minute changed, a wake was due, or something moved.
+    pressed: bool,
+    due: bool,
+    woken: bool,
+    animating: bool,
     /// When the window's first frame was presented: Start-up's, or Home's with none. The sources are read from
     /// then on, behind the Boot video.
     presented: Option<Instant>,
@@ -332,6 +354,12 @@ impl FrameTimes {
         late
     }
 
+    /// Counts a frame presented for the steady rate alone, with nothing moving: the gap to the next frame is counted
+    /// from it, but it is neither moving nor late, and its time is not part of what is said.
+    fn steady(&mut self, acquired: Instant) {
+        self.last = Some(acquired);
+    }
+
     /// What they were, and forgets them.
     fn said(&mut self) -> String {
         let ms = |time: Duration| time.as_secs_f32() * 1000.0;
@@ -436,6 +464,42 @@ enum HandBack {
 /// The minute it is, counted from 1970: what the clock's next change is told by.
 fn minute() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() / 60)
+}
+
+/// What Home's window presents for with nothing changed and nothing moving: the steady rate that keeps a TV with VRR
+/// out of its floor between animations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Steady {
+    /// A frame now: Home is in front, or the steady rate has come round.
+    Now,
+    /// A frame in this long: Home is not in front, and the steady rate has this long to come round.
+    Wait(Duration),
+    /// None: behind a game (or its Launch screen), occluded or minimized, or with `--no-steady`.
+    No,
+}
+
+/// What Home's window presents with nothing changed, as the display has it: in front, a frame every turn, which the
+/// FIFO swap chain presents once a vblank at the display's rate; otherwise a frame every [`STEADY`]. Covered, hidden
+/// (occluded or minimized), or with `--no-steady`, it presents only as something changes. `since_last` is how long the
+/// last frame got its buffer ago.
+fn steady(steady: bool, foreground: bool, covered: bool, hidden: bool, since_last: Duration) -> Steady {
+    if !steady || covered || hidden {
+        return Steady::No;
+    }
+    if foreground {
+        return Steady::Now;
+    }
+    match STEADY.saturating_sub(since_last) {
+        wait if wait.is_zero() => Steady::Now,
+        wait => Steady::Wait(wait),
+    }
+}
+
+/// Whether the frame about to be drawn is the steady rate's alone: nothing changed or moved (`stale`, input, the
+/// minute, a wake, an animation) and Home is not covered by a game. Only such a frame is left out of what
+/// `--log-frames` counts (#99); one that a key, a resize or a wake brought about in between is a real frame.
+fn steady_only(stale: bool, pressed: bool, due: bool, woken: bool, animating: bool, covered: bool) -> bool {
+    !stale && !pressed && !due && !woken && !animating && !covered
 }
 
 /// The longest Exit waits for the sound of leaving.
@@ -681,6 +745,16 @@ pub fn run(
         proxy: event_loop.create_proxy(),
         last_frame: Instant::now(),
         stale: true,
+        // The window is made in front (winit says so with `Focused`, but not on every platform), so it is read from
+        // the window once it exists: Home presents at the display's rate until it is told to be behind another.
+        foreground: true,
+        occluded: false,
+        surface_blocked: false,
+        steady: !args.no_steady,
+        pressed: false,
+        due: false,
+        woken: false,
+        animating: false,
         presented: None,
         home_presented: None,
         boot_video,
@@ -2004,6 +2078,9 @@ impl ApplicationHandler for App {
             let _ = proxy.send_event(());
         });
         let ready = [self.library_ready, window_ready, gpu_ready, since_start()];
+        // The window is made in front, but winit does not always send `Focused`: started behind another window (as
+        // Autostart does), Home would present at the display's rate in the background without this.
+        self.foreground = window.has_focus();
         self.state = Some(State { host, config, surface, gpu, ready, window });
         // The Dashboard's clock starts with the window: the time the window and the GPU took to be made is not
         // Signing you in's.
@@ -2468,9 +2545,9 @@ impl ApplicationHandler for App {
                 (*frames, *since) = ([0; 3], Instant::now());
             }
         }
-        // Home's window is drawn when something changed or is moving, and when the minute changes for the clock; behind
-        // a game or under its Launch screen only as the game's backdrop begins to cover it. The loop looks
-        // every IDLE at most, which is how late the clock can be.
+        // Home's window is drawn when something changed or is moving, when the minute changes for the clock, and at
+        // the steady rate below; behind a game or under its Launch screen only as the game's backdrop begins to cover
+        // it. The loop looks every IDLE at most, which is how late the clock can be.
         let due = minute() != self.minute;
         // The Idle screen's time is on the Overlay.
         if due && self.dashboard.idle_stage() == screens::idle::Stage::ShowingThings {
@@ -2480,6 +2557,10 @@ impl ApplicationHandler for App {
         let covered = self.dashboard.home_covered();
         let wake = state.host.wake().filter(|_| !covered).map(Duration::from_secs_f32);
         let woken = wake.is_some_and(|wake| self.last_frame.elapsed() >= wake);
+        let animating = state.host.animating();
+        // Carried to `RedrawRequested`, which decides there whether the frame it draws is the steady rate's alone: a
+        // key, a resize or a wake that comes between the two makes it a real frame, counted by `--log-frames` (#99).
+        (self.pressed, self.due, self.woken, self.animating) = (pressed, due, woken, animating);
         let mut home_wants = None;
         // The strip is drawn before Home, above. On a slow renderer Home also gives way to a Toast (its swirl holds
         // still, which the Dashboard sees to), and a frame of Home that does come is not begun while the Toast is
@@ -2491,16 +2572,38 @@ impl ApplicationHandler for App {
         let toast_soon = [toasts_want, queue].into_iter().flatten().any(|wait| wait < frame_takes);
         let toast_soon = toast_soon || self.dashboard.toasts().awaits_frame();
         let held = HOME_HELD.saturating_sub(self.home_done.elapsed());
+        // With nothing changed and nothing moving, Home's window still presents: in front at the display's rate, and
+        // otherwise every STEADY, so that a TV with VRR never drops to its floor between animations and jumps back
+        // for each one. Behind a game (or its Launch screen), occluded or minimized, or with --no-steady, only as
+        // something changes.
+        let hidden = self.occluded || state.window.is_minimized().unwrap_or(false);
+        // A swap chain that would not give a frame (`Timeout`/`Occluded`) is not asked at the display's rate: the
+        // steady rate is the soonest it is asked again, so a window nothing is shown in cannot spin the loop.
+        let foreground = self.foreground && !self.surface_blocked;
+        let steady = steady(self.steady, foreground, covered, hidden, self.last_frame.elapsed());
         // Behind a game Home's window is its backdrop: drawn when it begins to cover, and left.
         if self.backdrop.due(covered) {
             state.window.request_redraw();
-        } else if !covered && (self.stale || pressed || due || woken || state.host.animating()) {
+        } else if !covered && (self.stale || pressed || due || woken || animating) {
             if self.dashboard.home_gives_way() && toast_soon && !held.is_zero() {
                 self.stale |= pressed || due;
                 home_wants = Some(held);
             } else {
                 state.window.request_redraw();
             }
+        } else if matches!(steady, Steady::Now) {
+            // A frame for the steady rate alone: it changes nothing, so it neither makes Home stale nor is moving.
+            if self.dashboard.home_gives_way() && toast_soon && !held.is_zero() {
+                home_wants = Some(held);
+            } else {
+                state.window.request_redraw();
+            }
+        } else if let Steady::Wait(wait) = steady {
+            // The steady rate's next frame, and the host's next wake, whichever comes first.
+            home_wants = [Some(wait), wake.map(|wake| wake.saturating_sub(self.last_frame.elapsed()))]
+                .into_iter()
+                .flatten()
+                .min();
         } else if let Some(wake) = wake {
             home_wants = Some(wake.saturating_sub(self.last_frame.elapsed()));
         }
@@ -2591,7 +2694,11 @@ impl App {
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             // A modifier held while the window lost focus comes back up nowhere: none are held until told again.
-            WindowEvent::Focused(false) => self.modifiers = ModifiersState::empty(),
+            // Behind another window Home presents every STEADY at most, not at the display's rate.
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                self.foreground = false;
+            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 state.config.width = size.width;
                 state.config.height = size.height;
@@ -2605,6 +2712,7 @@ impl App {
             }
             // Alt+Tab to the Dashboard while the game is played: Home in front of it, as Home chosen in the Guide.
             WindowEvent::Focused(true) if self.launch.as_ref().is_some_and(Launch::game_in_front) => {
+                self.foreground = true;
                 if !self.dashboard.guide_open() {
                     eprintln!("launch: Home's window chosen over the game at {:.0} ms", since_start());
                     self.dashboard.show_dashboard();
@@ -2613,8 +2721,20 @@ impl App {
             }
             // What the backdrop drew may be gone: drawn again when Home's window is activated (as the game's goes),
             // shown again or rescaled.
-            WindowEvent::Focused(true) => self.backdrop.again(self.dashboard.home_covered(), "Home's window activated"),
-            WindowEvent::Occluded(false) => self.backdrop.again(self.dashboard.home_covered(), "Home's window shown"),
+            WindowEvent::Focused(true) => {
+                self.foreground = true;
+                self.backdrop.again(self.dashboard.home_covered(), "Home's window activated");
+            }
+            // Nothing of Home's window is seen while it is occluded, so it presents nothing, not even the steady
+            // rate: the swap chain would give no frame (`Occluded`) and the loop would spin. Shown again, it draws.
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    self.surface_blocked = false;
+                    self.stale = true;
+                    self.backdrop.again(self.dashboard.home_covered(), "Home's window shown");
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.backdrop.again(self.dashboard.home_covered(), "Home's window rescaled")
             }
@@ -2632,20 +2752,39 @@ impl App {
                 }
                 let began = since_start();
                 let turn = Instant::now();
+                // A frame is the steady rate's alone only if nothing changed or moved and this is the redraw that
+                // rate asked for: a key, a resize (which makes Home stale) or a wake between the turn and this frame
+                // makes it a real one, and `--log-frames` counts it (#99).
+                let steady_frame = steady_only(
+                    self.stale,
+                    self.pressed,
+                    self.due,
+                    self.woken,
+                    self.animating,
+                    self.dashboard.home_covered(),
+                );
                 self.ledger.enter_at(Part::HomeWait, turn);
                 self.stale = false;
                 self.minute = minute();
+                // A frame for the steady rate alone shows nothing new: it is not counted among the frames drawn, so
+                // `frames: home 0` still means Home is at rest (#99).
                 if let Some((frames, _)) = &mut self.frames {
-                    frames[0] += 1;
+                    if !steady_frame {
+                        frames[0] += 1;
+                    }
                 }
 
                 let frame = match state.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                        self.surface_blocked = false;
                         frame
                     }
                     wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                         // A turn all the same: what asked for it (a wake) is answered, and not asked again at once.
                         self.last_frame = Instant::now();
+                        // The steady rate is the soonest this is asked again, whether or not an `Occluded` event
+                        // ever comes: a window whose swap chain gives nothing cannot spin the loop.
+                        self.surface_blocked = true;
                         // Nothing of the window shows: a Toast drawn in it passes unseen, in its time.
                         if self.toast_strip.is_none() {
                             self.dashboard.toasts_presented(told(&mut self.told_time));
@@ -2719,7 +2858,11 @@ impl App {
                 }
                 if let Some(totals) = spent {
                     let spent = totals.since(&std::mem::replace(&mut self.frame_spent[0], totals));
-                    if let Some(gap) = self.frame_times[0].frame(turn, acquired, Instant::now(), self.moving) {
+                    if steady_frame {
+                        // A frame for the steady rate alone moves nothing: it is neither a moving frame nor late.
+                        // The next frame's gap is still counted from it.
+                        self.frame_times[0].steady(acquired);
+                    } else if let Some(gap) = self.frame_times[0].frame(turn, acquired, Instant::now(), self.moving) {
                         self.late.say("home", gap, &spent, draws(&self.draw_cost));
                     }
                 }
@@ -2826,6 +2969,61 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_front_home_presents_every_turn_and_behind_it_every_thirtieth_of_a_second() {
+        // In front, with nothing covering it: a frame now, however little or long since the last one.
+        assert_eq!(steady(true, true, false, false, Duration::ZERO), Steady::Now);
+        assert_eq!(steady(true, true, false, false, Duration::from_millis(40)), Steady::Now);
+        // Behind another window: every STEADY. 10 ms after the last frame, 23 ms of it are left; 40 ms, none.
+        assert_eq!(
+            steady(true, false, false, false, Duration::from_millis(10)),
+            Steady::Wait(Duration::from_millis(23))
+        );
+        assert_eq!(steady(true, false, false, false, STEADY), Steady::Now);
+        assert_eq!(steady(true, false, false, false, Duration::from_millis(40)), Steady::Now);
+        // Covered by a game, or by its Launch screen: never.
+        assert_eq!(steady(true, true, true, false, Duration::ZERO), Steady::No);
+        assert_eq!(steady(true, false, true, false, Duration::from_millis(40)), Steady::No);
+        // --no-steady: only as something changes, in front or behind.
+        assert_eq!(steady(false, true, false, false, Duration::ZERO), Steady::No);
+        assert_eq!(steady(false, false, false, false, Duration::from_millis(40)), Steady::No);
+    }
+
+    #[test]
+    fn occluded_or_minimized_home_presents_nothing_not_even_the_steady_rate() {
+        // Occluded (the TV off, or a topmost window over Home) or minimized: no frame, in front or behind.
+        for since_last in [Duration::ZERO, STEADY, Duration::from_millis(40)] {
+            assert_eq!(steady(true, true, false, true, since_last), Steady::No);
+            assert_eq!(steady(true, false, false, true, since_last), Steady::No);
+        }
+    }
+
+    #[test]
+    fn only_a_frame_nothing_changed_for_is_steady() {
+        // Nothing changed or moving, Home shown: the steady rate's alone, and left out of `--log-frames` (#99).
+        assert!(steady_only(false, false, false, false, false, false));
+        // Any reason for a real frame at the time it is drawn, even one that came after the steady rate asked:
+        // Home stale (a resize, a wake), input, the minute, a due wake, an animation, or a game covering Home.
+        assert!(!steady_only(true, false, false, false, false, false));
+        assert!(!steady_only(false, true, false, false, false, false));
+        assert!(!steady_only(false, false, true, false, false, false));
+        assert!(!steady_only(false, false, false, true, false, false));
+        assert!(!steady_only(false, false, false, false, true, false));
+        assert!(!steady_only(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn a_steady_frame_counts_neither_as_moving_nor_as_late_and_the_gap_is_from_it() {
+        let first = Instant::now();
+        let mut times = FrameTimes::default();
+        times.steady(first);
+        assert_eq!((times.frames, times.moving, times.late, times.from_rest), (0, 0, 0, 0));
+        // Moving again one steady frame later: the gap is from that frame's buffer, 8 ms, and is not late.
+        let next = first + Duration::from_millis(8);
+        assert_eq!(times.frame(first, next, next, true), None);
+        assert_eq!((times.frames, times.moving, times.late), (1, 1, 0));
+    }
 
     #[test]
     fn ctrl_v_and_shift_insert_paste_and_no_ctrl_or_alt_chord_types_anything() {
