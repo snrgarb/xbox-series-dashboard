@@ -20,7 +20,7 @@ use shell::power::{DryPower, Power, SystemPower};
 use shell::store::{Addresses, Ask, Asking, ProgramAddresses, SystemAddresses, Word};
 use shell::wake::{SystemWakes, Wakes};
 use shell::{Freezer, Key as OverlayKey, Launch, Mode, Overlay, Step, ToastStrip};
-use ui::{Button, Host, Press};
+use ui::{Button, Host, PadEvent, Press};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, WindowEvent};
@@ -231,6 +231,9 @@ struct App {
     late: LateFrames,
     /// A Game hub's opening, timed from A to its first frame and its last moving one, always (#214).
     hub_open: crate::hub_open::HubOpen,
+    /// Whether the foreground has been ours since a press was last dropped behind another program's window: the
+    /// first press dropped after it was is said in the log, and no other until ours is in front again.
+    pad_front: bool,
     /// The art lookup under way, if one is (docs/sources.md, "Art"): dropped, it stops.
     art: Option<library::art::Lookup>,
     /// It has been started once the sources were read: a new key starts it again, nothing else does.
@@ -421,6 +424,23 @@ fn pressed(key: &Key, text: Option<&str>, modifiers: ModifiersState, repeat: boo
 
 /// How often the Apps started before are looked for a window: the Guide lists those that have one as running.
 const APPS_EVERY: Duration = Duration::from_secs(2);
+
+/// The pad's events that are Home's this turn. The pad is read through XInput whoever has the foreground
+/// (`input::Pad`), so its events come with another program's window in front too: only the Guide button's are
+/// Home's then, so that the Guide still opens over it, and a `Release` of any other button, so that nothing is left
+/// thought held. The Guide is on the Overlay, a window of ours, so while it is open every event is Home's.
+fn pad_events_taken(events: Vec<PadEvent>, ours_in_front: bool, guide_open: bool) -> Vec<PadEvent> {
+    if ours_in_front || guide_open {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|event| match event {
+            PadEvent::Press(press) => press.button == Button::Guide,
+            PadEvent::GuideDown | PadEvent::GuideTap | PadEvent::GuideHeld | PadEvent::Release(_) => true,
+        })
+        .collect()
+}
 
 /// Who the Guide hands the foreground to as it closes over a running game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,6 +692,7 @@ pub fn run(
         toasts_said: (0, Seen::Nothing),
         cpu_renderer: false,
         hub_open: Default::default(),
+        pad_front: true,
         toast_posts: args.allow_toast_posts,
         home_took: Duration::ZERO,
         home_done: Instant::now(),
@@ -2316,6 +2337,18 @@ impl ApplicationHandler for App {
             self.overlay_stale = true;
         }
         self.ledger.enter(Part::Input);
+        // The pad is read whoever has the foreground (`input::Pad`): with another program's window in front only
+        // the Guide's events are Home's, and the first press that is dropped after the foreground was ours is said,
+        // with the window in front, so that a log can show it.
+        let front = shell::ours_in_front();
+        let read = events.len();
+        let events = pad_events_taken(events, front, self.dashboard.guide_open());
+        if front {
+            self.pad_front = true;
+        } else if self.pad_front && events.len() < read {
+            eprintln!("pad: ignored while {} is in front", shell::describe_foreground());
+            self.pad_front = false;
+        }
         let pressed = typed || !presses.is_empty() || !events.is_empty();
         let began = Instant::now();
         for event in events {
@@ -3040,5 +3073,36 @@ mod tests {
         refusals.configured();
         assert!(!refusals.pending(), "one that went through clears the count");
         assert!(refusals.refused(), "the next refusal starts the retry afresh");
+    }
+
+    #[test]
+    fn behind_another_window_only_the_guides_events_and_releases_are_homes() {
+        let press = |button, repeat| PadEvent::Press(Press { button, repeat });
+        let release = PadEvent::Release;
+        let events = vec![
+            PadEvent::GuideDown,
+            press(Button::A, false),
+            press(Button::Up, false),
+            press(Button::Down, true),
+            press(Button::Guide, false),
+            release(Button::A),
+            PadEvent::GuideHeld,
+            release(Button::Guide),
+            PadEvent::GuideTap,
+        ];
+        // Ours in front, or the Guide open on the Overlay: every event is Home's.
+        assert_eq!(pad_events_taken(events.clone(), true, false), events);
+        assert_eq!(pad_events_taken(events.clone(), false, true), events);
+        // Another program's window in front of a closed Guide: the Guide button's events and every release, and no
+        // other press, repeats among them.
+        let kept = vec![
+            PadEvent::GuideDown,
+            press(Button::Guide, false),
+            release(Button::A),
+            PadEvent::GuideHeld,
+            release(Button::Guide),
+            PadEvent::GuideTap,
+        ];
+        assert_eq!(pad_events_taken(events, false, false), kept);
     }
 }
