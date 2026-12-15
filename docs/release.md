@@ -1,8 +1,9 @@
 # Releases
 
 How a version of the Dashboard is cut, what CI makes of it, and what ships (#155). **CI publishes nothing.** It makes
-a portable zip and an installer as workflow artifacts; making a GitHub release of them, or the repository public, is
-the user's step and is never done by a workflow or an agent.
+a portable zip and an installer as workflow artifacts; a GitHub release of them is made by hand, by the maintainer
+or by an agent when the maintainer asks, and never by a workflow. Making the repository public is the maintainer's
+alone.
 
 ## The version
 
@@ -34,10 +35,13 @@ else `git rev-parse --short=7 HEAD`):
    - `XboxSeriesDashboard-<version>-portable.zip`, a folder of the same four files;
    - `SHA256SUMS.txt`.
 4. Try it: on the TV PC, `e2e/payloads/install` installs, starts and uninstalls it in a folder of its own (below).
-5. **Publishing is the user's.** A published release is what the Dashboard's updates find (docs/spec/updates.md): its
-   tag, its portable zip and `SHA256SUMS.txt`, under those names, are what an update reads, so a release needs all
-   three as CI makes them. To publish, they download the artifact and make the release by hand (`gh release
-   create v0.2.0 <files> --draft --latest`, then look and publish). Nothing in this repository does it.
+5. **Publishing is done by hand.** The maintainer does it, or an agent when the maintainer asks; no workflow does. A
+   published release is what the Dashboard's updates find (docs/spec/updates.md): its tag, its portable zip and
+   `SHA256SUMS.txt`, under those names, are what an update reads, so a release needs all three as CI makes them. To
+   publish, download the artifact and make the release by hand (`gh release create v0.2.0 <files> --draft --latest`,
+   then look and publish). If the published release does not show as Latest, mark it with `gh api -X PATCH
+   repos/snrgarb/xbox-series-dashboard/releases/<id> -f make_latest=true` (setting it in the same call that publishes a
+   draft can be ignored). Nothing in this repository does it.
 
    **Alphas are published as the latest release, not as pre-releases.** The Dashboard's updates ask GitHub for
    `/releases/latest` (`crates/update/src/lib.rs`, `SOURCE`), which never returns a draft or anything marked
