@@ -166,6 +166,42 @@ fn shell_open(start: &model::Start) -> isize {
     }
 }
 
+/// Whether a window of this process has the foreground: the Dashboard is what the user is looking at, not another
+/// program. A null foreground window (the user is switching windows, the lock screen) is not ours. True anywhere
+/// but Windows, where there is one window and the pad is Home's alone.
+pub fn ours_in_front() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        is_ours(GetForegroundWindow())
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Whether `hwnd` belongs to this process.
+#[cfg(windows)]
+unsafe fn is_ours(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    pid == std::process::id()
+}
+
+/// What the foreground window is, for the log: [`describe`]'s answer for the window in front now. "none" where
+/// there is no foreground window, and anywhere but Windows.
+pub fn describe_foreground() -> String {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        describe(GetForegroundWindow())
+    }
+    #[cfg(not(windows))]
+    {
+        "none".into()
+    }
+}
+
 /// A window, for the log: its handle, process, class and title.
 #[cfg(windows)]
 unsafe fn describe(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
@@ -198,12 +234,8 @@ unsafe fn take_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
-    };
-    let mut front = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
-    if front == std::process::id() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    if is_ours(GetForegroundWindow()) {
         return SetForegroundWindow(hwnd) != 0;
     }
     let key = |flags| INPUT {
