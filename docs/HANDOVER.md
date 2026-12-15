@@ -96,7 +96,10 @@ Things only the TV PC can settle. Each lists the run, the log lines to read, and
   and `frame times: <window>: wait ..., draw ...; moving: <n> frames at <rate> a second, longest gap <ms> (<ms> of
   it its wait), <late> late; from rest: <n> frames, their wait most <ms>`. A gap is from one frame's buffer to the
   next's (#99: it was from turn to turn, which billed the wait before a stretch's first frame to the second frame);
-  that first wait is said under `from rest`, as how late a stretch starts. Closed when the Overlay's moving rate is
+  that first wait is said under `from rest`, as how late a stretch starts. With nothing moving, Home's window presents
+  all the same, at the display's rate in front and every 1/30 s behind another window, so a TV with VRR never drops to
+  its floor between animations (`--no-steady`: draw only on change, as before); such steady frames are counted neither
+  as moving nor as late, so these numbers stay of movement alone. Closed when the Overlay's moving rate is
   at the display's (about 120 a second) with 0 late (a gap over 12 ms) per open and close; it was 108 to 115 a
   second with 2 to 7 late on 2026-11-16, 123 to 135 with 1 late on four of six on 2026-11-17, 124 to 129 with 1
   late on two of five on 2026-11-18. Each late frame is also said on its own line, with what the loop's thread did
