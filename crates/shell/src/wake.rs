@@ -4,10 +4,10 @@
 //!
 //! On Windows the system's own word is had with `PowerRegisterSuspendResumeNotification`, a callback on a thread of
 //! the system's, which needs no window (`WM_POWERBROADCAST` reaches only top-level windows, and winit's hides it).
-//! The callback marks the wake and wakes the loop, which asks `Wakes::woke` each turn. A Dashboard started with
+//! The callback marks the wake and wakes the loop, which asks `Wakes::take` each turn. A Dashboard started with
 //! `--allow-toast-posts` also takes a pretended wake from another program (`standin wake`, a `WM_COPYDATA` to the
 //! Toast strip's window: `model::post::WAKE_ID`), which goes the same way.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 /// Which wake it was: the system's own, or one another program pretended.
@@ -41,27 +41,62 @@ pub enum Lit {
 
 /// What tells the Dashboard that the machine has woken from sleep.
 pub trait Wakes {
-    /// Whether the machine has woken since this was last asked.
-    fn woke(&mut self) -> bool;
+    /// The wake waiting, if the machine has woken since this was last asked, and which wake it was.
+    fn take(&mut self) -> Option<Wake>;
+}
 
-    /// Which wake `woke` last took. Read right after it says `true`.
-    fn source(&self) -> Wake {
-        Wake::System
+const NO_WAKE: u8 = 0;
+const PRETENDED: u8 = 1;
+const SYSTEM: u8 = 2;
+
+/// A wake as the value in `Slot`.
+fn code(wake: Wake) -> u8 {
+    match wake {
+        Wake::System => SYSTEM,
+        Wake::Pretended => PRETENDED,
+    }
+}
+
+/// The wake `Slot` holds.
+fn decode(code: u8) -> Option<Wake> {
+    match code {
+        SYSTEM => Some(Wake::System),
+        PRETENDED => Some(Wake::Pretended),
+        _ => None,
+    }
+}
+
+/// The wake waiting to be taken: no wake, one pretended, or the system's. Both the wake and where it came from live in
+/// one atomic, so a take cannot see one without the other. That value is the whole of the state, so the orderings only
+/// have to make the swaps atomic.
+struct Slot(AtomicU8);
+
+impl Slot {
+    const fn new() -> Self {
+        Self(AtomicU8::new(NO_WAKE))
+    }
+
+    /// Marks a wake. `fetch_max` keeps the higher: a system wake already waiting is never downgraded by a pretended one
+    /// arriving after it, which would leave the display dark.
+    fn mark(&self, wake: Wake) {
+        self.0.fetch_max(code(wake), Ordering::AcqRel);
+    }
+
+    /// Takes the wake waiting, and with it which wake it was, in a single step.
+    fn take(&self) -> Option<Wake> {
+        decode(self.0.swap(NO_WAKE, Ordering::Acquire))
     }
 }
 
 /// Set when the machine has resumed, or a wake was pretended, until it is taken.
-static WOKE: AtomicBool = AtomicBool::new(false);
-/// Whether the wake waiting in `WOKE` was the system's (`true`) or pretended (`false`).
-static SYSTEM: AtomicBool = AtomicBool::new(true);
+static WOKE: Slot = Slot::new();
 /// Wakes the Dashboard's loop, from whatever thread heard.
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Marks a wake, and wakes the loop to hear of it.
 fn mark(how: &str, wake: Wake) {
     eprintln!("wake: {how} at {:.0} ms", crate::since_start());
-    SYSTEM.store(wake == Wake::System, Ordering::Relaxed);
-    WOKE.store(true, Ordering::Relaxed);
+    WOKE.mark(wake);
     if let Some(wake) = WAKER.get() {
         wake();
     }
@@ -84,7 +119,7 @@ pub fn light_display(wake: Wake) -> Lit {
     }
     #[cfg(windows)]
     {
-        win::light()
+        win::light(wake)
     }
     #[cfg(not(windows))]
     {
@@ -114,28 +149,20 @@ impl SystemWakes {
 }
 
 impl Wakes for SystemWakes {
-    fn woke(&mut self) -> bool {
-        WOKE.swap(false, Ordering::Relaxed)
-    }
-
-    fn source(&self) -> Wake {
-        if SYSTEM.load(Ordering::Relaxed) {
-            Wake::System
-        } else {
-            Wake::Pretended
-        }
+    fn take(&mut self) -> Option<Wake> {
+        WOKE.take()
     }
 }
 
-/// A test's: it wakes when the test says.
+/// A test's: it wakes when the test says, as either kind.
 #[derive(Default)]
 pub struct FakeWakes {
-    pub pending: bool,
+    pub pending: Option<Wake>,
 }
 
 impl Wakes for FakeWakes {
-    fn woke(&mut self) -> bool {
-        std::mem::take(&mut self.pending)
+    fn take(&mut self) -> Option<Wake> {
+        self.pending.take()
     }
 }
 
@@ -159,25 +186,23 @@ mod win {
 
     /// Turns the display on after a system resume with nobody yet there: asks the display to stay on, then injects one
     /// mouse move of nothing, which the session counts as the user being back. Says which way it went.
-    pub fn light() -> super::Lit {
+    pub fn light(wake: super::Wake) -> super::Lit {
         let automatic = unsafe { IsSystemResumeAutomatic() } != 0;
-        if !super::should_light(super::Wake::System, automatic) {
+        if !super::should_light(wake, automatic) {
             eprintln!("wake: the user woke it: the display is already on at {:.0} ms", crate::since_start());
             return super::Lit::Attended;
         }
         // One-shot, not ES_CONTINUOUS: the request is for this wake, not a claim held onward.
         let state = unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
-        let state_error = if state == 0 { Some(std::io::Error::last_os_error()) } else { None };
+        // `SetThreadExecutionState` does not set the last error on failing, so there is none to report.
+        let execution =
+            if state == 0 { "execution state failed".to_string() } else { "execution state set".to_string() };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } },
         };
         let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
         let sent_error = if sent == 0 { Some(std::io::Error::last_os_error()) } else { None };
-        let execution = match state_error {
-            Some(error) => format!("execution state failed: {error}"),
-            None => "execution state set".to_string(),
-        };
         match sent_error {
             Some(error) => eprintln!(
                 "wake: unattended (Wake-on-LAN or a timer): turning the display on at {:.0} ms \
@@ -241,9 +266,40 @@ mod tests {
 
     #[test]
     fn a_wake_is_heard_once() {
-        let mut fake = FakeWakes { pending: true };
-        assert!(fake.woke());
-        assert!(!fake.woke());
+        let mut fake = FakeWakes { pending: Some(Wake::Pretended) };
+        assert_eq!(fake.take(), Some(Wake::Pretended));
+        assert_eq!(fake.take(), None);
+    }
+
+    #[test]
+    fn a_system_wake_is_not_downgraded_by_a_pretended_one_after_it() {
+        let slot = Slot::new();
+        slot.mark(Wake::System);
+        slot.mark(Wake::Pretended);
+        assert_eq!(slot.take(), Some(Wake::System));
+    }
+
+    #[test]
+    fn a_system_wake_after_a_pretended_one_is_the_system_s() {
+        let slot = Slot::new();
+        slot.mark(Wake::Pretended);
+        slot.mark(Wake::System);
+        assert_eq!(slot.take(), Some(Wake::System));
+    }
+
+    #[test]
+    fn a_pretended_wake_alone_is_pretended() {
+        let slot = Slot::new();
+        slot.mark(Wake::Pretended);
+        assert_eq!(slot.take(), Some(Wake::Pretended));
+    }
+
+    #[test]
+    fn a_taken_wake_is_taken_once() {
+        let slot = Slot::new();
+        slot.mark(Wake::System);
+        assert_eq!(slot.take(), Some(Wake::System));
+        assert_eq!(slot.take(), None);
     }
 
     #[test]
