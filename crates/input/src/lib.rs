@@ -264,6 +264,45 @@ pub struct Pad {
 /// How often the pads are read.
 #[cfg_attr(not(windows), allow(dead_code))]
 const READ_EVERY: Duration = Duration::from_millis(4);
+/// How often a slot that is not connected is looked at. Asking XInput after an empty slot costs some 200 us, where a
+/// pad that answers costs 8, so with one pad among four, asking after all of them every tick would burn about 15% of
+/// a core. Microsoft's guidance is to look for new controllers every few seconds rather than every frame; a pad
+/// switched on is found within this.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+
+/// Which of XInput's four slots to ask this tick: one with a pad in it every tick, and one without once every
+/// `LOOK_EVERY`, so an empty slot costs nothing in between while a pad switched on is still found.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+struct Slots {
+    /// Whether each slot answered the last time it was asked, which is the last tick for one connected.
+    connected: [bool; 4],
+    /// When each empty slot was last looked at.
+    last_look: [Option<Instant>; 4],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Slots {
+    /// Which slots to read now.
+    fn due(&self, now: Instant) -> [bool; 4] {
+        std::array::from_fn(|slot| {
+            self.connected[slot] || self.last_look[slot].is_none_or(|looked| now >= looked + LOOK_EVERY)
+        })
+    }
+
+    /// What the slots `due` asked said: `Some` for each one read and whether it answered, `None` for one not read.
+    fn looked(&mut self, now: Instant, answers: [Option<bool>; 4]) {
+        for (slot, answered) in answers.into_iter().enumerate() {
+            if let Some(connected) = answered {
+                self.connected[slot] = connected;
+                if !connected {
+                    self.last_look[slot] = Some(now);
+                }
+            }
+        }
+    }
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 struct Reader {
@@ -327,10 +366,13 @@ impl Pad {
                             .expect("the pad's battery thread starts");
                     }
                     let (mut held, mut watch) = (Presses::default(), Watch::default());
+                    let mut slots = Slots::default();
                     let mut last: [Option<Reading>; 4] = [None; 4];
                     loop {
                         let now = Instant::now();
-                        let (buttons, first, readings) = reader.read();
+                        let due = slots.due(now);
+                        let (buttons, first, readings) = reader.read(due);
+                        slots.looked(now, std::array::from_fn(|slot| due[slot].then(|| readings[slot].is_some())));
                         held.set_repeat(*shared.repeat.lock().unwrap());
                         let events = held.update(buttons, now);
                         let mut news = !events.is_empty();
@@ -421,7 +463,7 @@ impl RawPads {
     pub fn read(&self) -> [Option<u16>; 4] {
         #[cfg(windows)]
         {
-            self.reader.read().2.map(|reading| reading.map(|reading| reading.buttons))
+            self.reader.read([true; 4]).2.map(|reading| reading.map(|reading| reading.buttons))
         }
         #[cfg(not(windows))]
         {
@@ -453,13 +495,16 @@ impl Reader {
     }
 
     /// Every pad's buttons together, the left stick counting as the d-pad, the first pad connected, and each slot's
-    /// reading.
-    fn read(&self) -> (u32, Option<u32>, [Option<Reading>; 4]) {
+    /// reading: only the slots `due` names are asked, and the rest read as empty.
+    fn read(&self, due: [bool; 4]) -> (u32, Option<u32>, [Option<Reading>; 4]) {
         let (mut buttons, mut first, mut readings) = (0u32, None, [None; 4]);
         unsafe {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
             if let Some(get_state) = self.get_state {
                 for user in 0..4 {
+                    if !due[user as usize] {
+                        continue;
+                    }
                     let mut state = State::default();
                     if get_state(user, &mut state) != 0 {
                         continue;
@@ -645,6 +690,77 @@ mod tests {
         assert_eq!(presses.update(GUIDE_KEY, start), [PadEvent::GuideDown]);
         assert!(presses.update(GUIDE_KEY, start + ms(2000)).is_empty());
         assert_eq!(presses.update(0, start + ms(2100)), [GUIDE_UP, PadEvent::GuideTap]);
+    }
+
+    /// What the slots asked by `due` answered: the ones in `connected` did, the others did not, the rest were not
+    /// asked.
+    fn answers(due: [bool; 4], connected: &[u32]) -> [Option<bool>; 4] {
+        std::array::from_fn(|slot| due[slot].then(|| connected.contains(&(slot as u32))))
+    }
+
+    #[test]
+    fn a_connected_slot_is_read_every_tick() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        slots.looked(start, answers(slots.due(start), &[2]));
+        for tick in 1..100 {
+            let now = start + READ_EVERY * tick;
+            assert_eq!(slots.due(now), [false, false, true, false]);
+            slots.looked(now, answers(slots.due(now), &[2]));
+        }
+    }
+
+    #[test]
+    fn an_empty_slot_is_read_once_then_not_again_until_two_seconds_later() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        assert_eq!(slots.due(start), [true; 4], "nothing looked at yet: all four");
+        slots.looked(start, answers(slots.due(start), &[0]));
+        let before = start + LOOK_EVERY - READ_EVERY;
+        assert_eq!(slots.due(before), [true, false, false, false]);
+        slots.looked(before, answers(slots.due(before), &[0]));
+        assert_eq!(slots.due(start + LOOK_EVERY), [true; 4]);
+    }
+
+    #[test]
+    fn a_slot_that_answers_is_read_every_tick_from_then() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        slots.looked(start, answers(slots.due(start), &[]));
+        let at = start + LOOK_EVERY;
+        assert_eq!(slots.due(at), [true; 4]);
+        slots.looked(at, answers([true; 4], &[3]));
+        assert_eq!(slots.due(at + READ_EVERY), [false, false, false, true]);
+        assert_eq!(slots.due(at + ms(1900)), [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_slot_that_stops_answering_is_looked_at_again_only_after_two_seconds() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        slots.looked(start, answers(slots.due(start), &[1]));
+        let gone = start + READ_EVERY;
+        assert_eq!(slots.due(gone), [false, true, false, false]);
+        slots.looked(gone, answers(slots.due(gone), &[]));
+        assert_eq!(slots.due(gone + READ_EVERY), [false; 4]);
+        assert!(!slots.due(gone + LOOK_EVERY - READ_EVERY)[1]);
+        assert!(slots.due(gone + LOOK_EVERY)[1]);
+    }
+
+    #[test]
+    fn with_no_pad_connected_all_four_slots_are_looked_at_every_two_seconds() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        slots.looked(start, answers(slots.due(start), &[]));
+        let mut at = start;
+        for _ in 0..3 {
+            for tick in 1..LOOK_EVERY.as_millis() as u64 / READ_EVERY.as_millis() as u64 {
+                assert_eq!(slots.due(at + READ_EVERY * tick as u32), [false; 4]);
+            }
+            at += LOOK_EVERY;
+            assert_eq!(slots.due(at), [true; 4]);
+            slots.looked(at, answers([true; 4], &[]));
+        }
     }
 
     #[test]
