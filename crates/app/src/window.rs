@@ -2330,6 +2330,9 @@ impl ApplicationHandler for App {
 
         // Woken from sleep: Who's playing today? asks again, if it asks on waking.
         if self.wakes.woke() {
+            // The display is dark after a Wake-on-LAN or timer wake until someone touches a key: light it here, but
+            // leave a wake the user made, or a pretended one, alone.
+            shell::wake::light_display(self.wakes.source());
             let asked = self.dashboard.woke_from_sleep();
             let what = if asked { "Who's playing today? asks" } else { "nothing asked" };
             eprintln!("startup: woke from sleep at {:.0} ms: {what}", since_start());
