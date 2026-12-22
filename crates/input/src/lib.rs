@@ -304,6 +304,16 @@ impl Slots {
     }
 }
 
+/// What the slots to ask at `now` said, recorded in `slots` for the next tick: a slot not asked, or one whose pad did
+/// not answer, reads as none. The decision is here, apart from XInput, so a test can stand in for it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_slots(slots: &mut Slots, now: Instant, ask: impl FnOnce([bool; 4]) -> [Option<u16>; 4]) -> [Option<u16>; 4] {
+    let due = slots.due(now);
+    let readings = ask(due);
+    slots.looked(now, std::array::from_fn(|slot| due[slot].then(|| readings[slot].is_some())));
+    readings
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 struct Reader {
     #[cfg(windows)]
@@ -444,6 +454,8 @@ impl Pad {
 pub struct RawPads {
     #[cfg(windows)]
     reader: Reader,
+    /// Which slots to ask this call: a pad's every one, an empty slot's every `LOOK_EVERY`.
+    slots: Slots,
 }
 
 impl Default for RawPads {
@@ -457,17 +469,23 @@ impl RawPads {
         Self {
             #[cfg(windows)]
             reader: Reader::new(),
+            slots: Slots::default(),
         }
     }
 
-    pub fn read(&self) -> [Option<u16>; 4] {
+    /// Each pad's buttons this call, none for a slot not asked or a pad not connected: a connected slot is read every
+    /// call, an empty one every `LOOK_EVERY` (`Slots`), so an empty slot costs nothing in between while a pad switched
+    /// on is still found.
+    pub fn read(&mut self) -> [Option<u16>; 4] {
+        let now = Instant::now();
         #[cfg(windows)]
         {
-            self.reader.read([true; 4]).2.map(|reading| reading.map(|reading| reading.buttons))
+            let (reader, slots) = (&self.reader, &mut self.slots);
+            read_slots(slots, now, |due| reader.read(due).2.map(|reading| reading.map(|reading| reading.buttons)))
         }
         #[cfg(not(windows))]
         {
-            [None; 4]
+            read_slots(&mut self.slots, now, |_| [None; 4])
         }
     }
 }
@@ -761,6 +779,40 @@ mod tests {
             assert_eq!(slots.due(at), [true; 4]);
             slots.looked(at, answers([true; 4], &[]));
         }
+    }
+
+    /// What the slots asked by `due` said: the pads in `pads`, nothing for the other slots asked, and the rest not
+    /// asked.
+    fn answering(due: [bool; 4], pads: &[(usize, u16)]) -> [Option<u16>; 4] {
+        std::array::from_fn(|slot| {
+            due[slot].then(|| pads.iter().find(|&&(pad, _)| pad == slot).map(|&(_, buttons)| buttons)).flatten()
+        })
+    }
+
+    #[test]
+    fn raw_pads_read_a_connected_slot_every_call_and_an_empty_one_once_every_two_seconds() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        let (a, b) = (A as u16, 0x2000);
+        let pad = [(1, a)];
+        // Nothing looked at yet: all four are asked, and the pad in slot 1 answers.
+        assert_eq!(read_slots(&mut slots, start, |due| answering(due, &pad)), [None, Some(a), None, None]);
+        // Every call after, the pad is read; the empty slots are not asked, so they read as none.
+        let ticks = LOOK_EVERY.as_millis() as u32 / READ_EVERY.as_millis() as u32;
+        for tick in 1..ticks - 1 {
+            let now = start + READ_EVERY * tick;
+            assert_eq!(read_slots(&mut slots, now, |due| answering(due, &pad)), [None, Some(a), None, None]);
+        }
+        // Two seconds after the first look the empty slots are asked again: a pad switched on in slot 2 shows then,
+        // and not on the call before.
+        let switched = [(1, a), (2, b)];
+        let before = start + READ_EVERY * (ticks - 1);
+        assert_eq!(read_slots(&mut slots, before, |due| answering(due, &switched)), [None, Some(a), None, None]);
+        let look = start + READ_EVERY * ticks;
+        assert_eq!(read_slots(&mut slots, look, |due| answering(due, &switched)), [None, Some(a), Some(b), None]);
+        // Having answered, it is read every call from then.
+        let next = look + READ_EVERY;
+        assert_eq!(read_slots(&mut slots, next, |due| answering(due, &switched)), [None, Some(a), Some(b), None]);
     }
 
     #[test]
