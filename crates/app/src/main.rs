@@ -92,9 +92,6 @@ pub struct Args {
     /// Start at Home, with no Start-up: no Boot video whatever is chosen. What the tests start with, but the one
     /// that asks for Start-up.
     no_startup: bool,
-    /// Home's window presents only as something changes, as it did before the steady rate: for comparison, and for a
-    /// machine without VRR that would rather the GPU idle.
-    no_steady: bool,
     /// Every sound played is a line in the log.
     log_sounds: bool,
     /// Say every few seconds how many frames were drawn: what an idle Dashboard is checked by.
@@ -192,7 +189,7 @@ pub fn focus_presses(tile: Option<usize>) -> Vec<ui::Button> {
 const USAGE: &str = "usage: dashboard [--steam <steam root> | --library <file.json>] [--data-dir <dir>] [--windowed]
                  [--epic <dir>] [--gog <dir>] [--ea <dir>] [--ubisoft <dir>] [--battlenet <dir>]
                  [--xbox <dir>] [--gamepass <dir>]
-                 [--media <dir>] [--no-startup] [--no-steady] [--log-sounds] [--log-frames] [--log-focus] [--dry-power]
+                 [--media <dir>] [--no-startup] [--log-sounds] [--log-frames] [--log-focus] [--dry-power]
                  [--fake-media [--fake-media-art <picture>]]
                  [--fake-pad-battery <percent> | empty | low | medium | full | wired | none]
                  [--log-queue-sources]
@@ -276,7 +273,6 @@ fn parse_args(given: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--clock" => args.clock = Some(value()?),
             "--media" => args.media = Some(value()?.into()),
             "--no-startup" => args.no_startup = true,
-            "--no-steady" => args.no_steady = true,
             "--log-sounds" => args.log_sounds = true,
             "--log-frames" => args.log_frames = true,
             "--log-focus" => args.log_focus = true,
