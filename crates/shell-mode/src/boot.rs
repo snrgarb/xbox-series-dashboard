@@ -381,7 +381,7 @@ fn pad_thread() -> mpsc::Receiver<(PadPresses, Vec<String>)> {
         .name("shell pad".into())
         .spawn(move || {
             let began = Instant::now();
-            let pads = input::RawPads::new();
+            let mut pads = input::RawPads::new();
             let mut watch = PadWatch::default();
             loop {
                 let mut presses = PadPresses::default();
